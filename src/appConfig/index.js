@@ -149,6 +149,9 @@ const config = {
     : undefined,
   COMPUTER_WORKSPACE_DIR: process.env.COMPUTER_WORKSPACE_DIR,
   COMPUTER_LOG_DIR: process.env.COMPUTER_LOG_DIR,
+  // per-agent 卷的属主（rcoder 建 agent 容器时注入）。非空即"单用户卷视角"：COMPUTER_WORKSPACE_DIR
+  // 就是该用户的家目录，没有 {userId} 这一层。与 Rust 版 file-server 用同一个变量；未设置即共享卷形态。
+  RCODER_AGENT_BOUND_USER_ID: (process.env.RCODER_AGENT_BOUND_USER_ID || "").trim(),
   // userapp 项目专用目录：工作空间 {USERAPP_WORKSPACE_DIR}/{appId}，日志直接使用 {USERAPP_LOG_DIR}（已按 appId 挂载）
   USERAPP_WORKSPACE_DIR: process.env.USERAPP_WORKSPACE_DIR,
   USERAPP_LOG_DIR: process.env.USERAPP_LOG_DIR,
@@ -188,5 +191,25 @@ const config = {
         .filter(Boolean)
     : [".git", ".tmp", ".claude", ".agents", ".nuwax-harness", ".opencode", ".agent-store", ".logs", ".npmrc", "__pycache__", "node_modules", "dist", "pnpm-lock.yaml", "yarn.lock", "package-lock.json"],
 };
+
+/**
+ * 校验配置项之间的约束（Fail Fast：启动即报错，好过运行期读错目录）。
+ * @param {object} cfg 配置对象
+ * @throws {Error} 声明了卷属主却没有工作区根——单用户卷视角无处落地
+ */
+export function validateConfig(cfg) {
+  if (cfg.RCODER_AGENT_BOUND_USER_ID && !cfg.COMPUTER_WORKSPACE_DIR) {
+    throw new Error(
+      "RCODER_AGENT_BOUND_USER_ID is set but COMPUTER_WORKSPACE_DIR is empty: the single-user volume view needs the workspace root"
+    );
+  }
+}
+
+try {
+  validateConfig(config);
+} catch (error) {
+  console.error(`Invalid configuration: ${error.message}`);
+  throw error;
+}
 
 export default config;

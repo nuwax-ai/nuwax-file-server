@@ -37,7 +37,7 @@ import {
 import {
   writeAgentHookConfigs,
 } from "./hookConfigUtils.js";
-import { ensureWorkspaceDir, resolveWorkspaceDir, resolveWorkspaceRoot } from "./workspaceContext.js";
+import { computerUserRoot, ensureWorkspaceDir, resolveWorkspaceDir, resolveWorkspaceRoot } from "./workspaceContext.js";
 
 /**
  * 规范化 skillUrls 参数，兼容数组/JSON 字符串/单字符串
@@ -1724,11 +1724,7 @@ async function pushSkillsToWorkspace(userId, cId, file, skillUrls, agentId, serv
     if (service?.isUserApp) {
       userWorkspaceRoot = resolveWorkspaceDir(service, userId, cId);
     } else if (config.COMPUTER_WORKSPACE_DIR) {
-      userWorkspaceRoot = path.join(
-        config.COMPUTER_WORKSPACE_DIR,
-        String(userId),
-        String(cId)
-      );
+      userWorkspaceRoot = path.join(computerUserRoot(userId), String(cId));
     }
     if (isWorkspaceSkillsSymlinked(userWorkspaceRoot)) {
       return pushSkillsToAgentStore(userId, cId, agentId, file, skillUrls, service);
