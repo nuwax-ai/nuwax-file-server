@@ -1,4 +1,4 @@
-import { exec } from "child_process";
+import { execFile } from "child_process";
 import path from "path";
 import fs from "fs";
 import { log } from "../log/logUtils.js";
@@ -27,9 +27,9 @@ async function fixExecutablePermissionsRecursive(dir) {
         if (isExecutable) {
           try {
             await fs.promises.chmod(fullPath, 0o755);
-            // 移除隔离标记
+            // 移除隔离标记（execFile 不经 shell：文件名含 $() / 反引号时不会被展开执行）
             await new Promise((resolve) => {
-              exec(`xattr -d com.apple.quarantine "${fullPath}"`, () =>
+              execFile("xattr", ["-d", "com.apple.quarantine", fullPath], () =>
                 resolve()
               );
             });
@@ -98,10 +98,10 @@ async function ensureDevBinariesExecutable(projectPath) {
           }
         } catch (_) {}
 
-        // 尝试移除隔离标记（macOS）
+        // 尝试移除隔离标记（macOS；execFile 不经 shell，文件名不会被当作命令展开）
         try {
           await new Promise((resolve) => {
-            exec(`xattr -d com.apple.quarantine "${filePath}"`, () =>
+            execFile("xattr", ["-d", "com.apple.quarantine", filePath], () =>
               resolve()
             );
           });

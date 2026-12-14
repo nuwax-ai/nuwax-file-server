@@ -10,8 +10,10 @@ import router from "./routes/router.js";
 import { cleanupInitProjectOnStartup } from "./utils/project/initProjectCleanupUtils.js";
 import { resolveServiceContext, resolveWorkspaceDir } from "./utils/computer/workspaceContext.js";
 import { escapesRoot } from "./utils/computer/computerFileUtils.js";
+import { assertSafeSegment } from "./utils/common/projectPathUtils.js";
 import { startScheduler, stopScheduler } from "./scheduler/pnpmPruneScheduler.js";
 import path from "path";
+import fs from "fs";
 import fsp from "fs/promises";
 
 const app = express();
@@ -78,6 +80,14 @@ app.use("/api/page/static/:projectId", async (req, res, next) => {
   if (!projectId || filePath === "/") {
     return res.status(404).send("Not Found");
   }
+  // projectId 直接作为 PROJECT_SOURCE_DIR 下的一级目录名：为 .. 时会把根抬到父目录，
+  // 使后续 escapesRoot 失效（父目录存在、realpath 成功），必须按单段名校验
+  let safeProjectId;
+  try {
+    safeProjectId = assertSafeSegment(projectId, "projectId");
+  } catch {
+    return res.status(404).send("Not Found");
+  }
 
   // 设置 CORS 头，允许跨域访问静态资源（必须在 sendFile 之前设置）
   const origin = req.headers.origin;
@@ -103,8 +113,13 @@ app.use("/api/page/static/:projectId", async (req, res, next) => {
   // 对可能被多次编码的路径做安全解码（支持中文等）
   const decodedPath = safeDecodePath(filePath);
 
-  const projectRoot = path.join(config.PROJECT_SOURCE_DIR, projectId);
+  const projectRoot = path.join(config.PROJECT_SOURCE_DIR, safeProjectId);
   const fullPath = path.join(projectRoot, decodedPath);
+  // 项目目录不存在（如项目已删除）：与原 sendFile ENOENT → next() 路径一致，交给 notFoundHandler 返回 404；
+  // 不走 escapesRoot 的 fail-close 分支，避免同一场景响应体格式由 JSON 变为纯文本
+  if (!fs.existsSync(projectRoot)) {
+    return next();
+  }
   // realpath 级根边界：路径经符号链接（含目录链接中段，如 link->/etc 后取 link/passwd）
   // 解析后越出项目目录的按 404 处理，不泄露内容与大小
   if (await escapesRoot(projectRoot, fullPath)) {
@@ -178,6 +193,10 @@ app.use("/api/computer/static/:userId/:cId", async (req, res, next) => {
     : resolveWorkspaceDir(service, userId, cId);
   const fullPath = path.join(targetRoot, decodedPath);
 
+  // 目标根不存在：与原 sendFile ENOENT → next() 路径一致，交给 notFoundHandler 返回 404
+  if (!fs.existsSync(targetRoot)) {
+    return next();
+  }
   // realpath 级根边界：路径经符号链接（含目录链接中段）解析后越出目标根的按 404 处理，
   // 不泄露内容与大小（与 file-list/resolve-file 的 escapesRoot 同一守卫）
   if (await escapesRoot(targetRoot, fullPath)) {

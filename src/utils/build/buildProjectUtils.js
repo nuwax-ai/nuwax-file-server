@@ -1,4 +1,4 @@
-import { exec } from "child_process";
+import spawn from "cross-spawn";
 import path from "path";
 import fs from "fs";
 import { log, logBuild } from "../log/logUtils.js";
@@ -102,39 +102,100 @@ function composeBuildScriptError(projectId, command, error, stdout, stderr) {
   });
 }
 
-//执行build脚本
-function runBuildScript(projectId, projectPath, scriptName, extraArgs = []) {
+/**
+ * 以 argv 数组 + cwd 执行命令并收集输出（不经 shell）。
+ * - 调用方传入的任何参数（如 basePath）都作为独立 argv 交给子进程，不会被 shell 当作元字符解释
+ * - 使用 cross-spawn 而非 child_process.execFile：Windows 下 pnpm 是 pnpm.cmd，execFile 直接 spawn
+ *   会 ENOENT，cross-spawn 能正确解析 .cmd（与项目内 git / 服务管理处的用法一致）
+ * - 语义对齐原 exec：继承 env、输出总量超过 maxBuffer 时 kill 子进程并报错（与 exec 的
+ *   "maxBuffer exceeded" 行为一致）、失败时抛出带 "Command failed: …" 前缀与 stdout/stderr 的
+ *   Error（composeBuildScriptError 只用 message 与两路输出）
+ * @param {string} command 可执行文件
+ * @param {string[]} args 参数数组
+ * @param {{ cwd: string, env?: NodeJS.ProcessEnv, maxBuffer?: number }} options
+ * @returns {Promise<{ stdout: string, stderr: string }>}
+ */
+function runCapture(command, args, { cwd, env = process.env, maxBuffer = 10 * 1024 * 1024 }) {
   return new Promise((resolve, reject) => {
-    const argsPart =
-      Array.isArray(extraArgs) && extraArgs.length > 0
-        ? " -- " + extraArgs.map((s) => String(s)).join(" ")
-        : "";
-    const command = `cd ${projectPath} && pnpm run ${scriptName}${argsPart}`;
-    logBuild(projectId, "INFO", "Execute command", { command });
-    // 同步输出到普通日志也打印一次，便于从统一日志流检索
-    try {
-      log(projectId, "INFO", "Execute build script", { command, cwd: projectPath });
-    } catch (_) {}
-
-    exec(
-      command,
-      {
-        env: process.env, // 继承父进程的环境变量，包括 pnpm 配置
-        maxBuffer: 10 * 1024 * 1024, // 10MB 缓冲区
-      },
-      (error, stdout, stderr) => {
-      if (error) {
-        logBuild(projectId, "ERROR", "Execution error", {
-          error: error.message,
-          stderr,
-          stdout,
-        });
-        return reject(composeBuildScriptError(projectId, command, error, stdout, stderr));
+    const display = `${command} ${args.join(" ")}`;
+    const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let overflowed = false;
+    const append = (chunk, toStdout) => {
+      if (overflowed) return;
+      if (stdout.length + stderr.length + chunk.length > maxBuffer) {
+        // 对齐 exec：超限即终止子进程（close 回调里据此报错）
+        overflowed = true;
+        try {
+          child.kill();
+        } catch (_) {}
+        return;
       }
-      logBuild(projectId, "INFO", "Script execution completed", { stdout });
-      resolve(stdout);
+      if (toStdout) stdout += chunk;
+      else stderr += chunk;
+    };
+    if (child.stdout) {
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (d) => append(d, true));
+    }
+    if (child.stderr) {
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (d) => append(d, false));
+    }
+    child.on("error", (err) => {
+      // 对齐 exec 在无法启动进程时的错误形态
+      const e = new Error(`Command failed: ${display}\n${err.message}`);
+      e.code = err.code;
+      reject(Object.assign(e, { stdout, stderr }));
+    });
+    child.on("close", (code, signal) => {
+      if (overflowed) {
+        const e = new Error(`Command failed: ${display}\nstdout maxBuffer length exceeded`);
+        e.killed = true;
+        return reject(Object.assign(e, { stdout, stderr }));
+      }
+      if (code === 0) {
+        return resolve({ stdout, stderr });
+      }
+      const tail = stderr.trim();
+      const e = new Error(
+        `Command failed: ${display}${tail ? `\n${tail}` : ""}\nexited with code ${code}${signal ? `, signal ${signal}` : ""}`
+      );
+      e.code = code;
+      e.signal = signal;
+      reject(Object.assign(e, { stdout, stderr }));
     });
   });
+}
+
+//执行build脚本
+function runBuildScript(projectId, projectPath, scriptName, extraArgs = []) {
+  const args = ["run", scriptName];
+  if (Array.isArray(extraArgs) && extraArgs.length > 0) {
+    args.push("--", ...extraArgs.map((s) => String(s)));
+  }
+  const command = `pnpm ${args.join(" ")}`;
+  logBuild(projectId, "INFO", "Execute command", { command, cwd: projectPath });
+  // 同步输出到普通日志也打印一次，便于从统一日志流检索
+  try {
+    log(projectId, "INFO", "Execute build script", { command, cwd: projectPath });
+  } catch (_) {}
+
+  return runCapture("pnpm", args, { cwd: projectPath, env: process.env }).then(
+    ({ stdout, stderr }) => {
+      logBuild(projectId, "INFO", "Script execution completed", { stdout });
+      return stdout;
+    },
+    (error) => {
+      logBuild(projectId, "ERROR", "Execution error", {
+        error: error.message,
+        stderr: error.stderr,
+        stdout: error.stdout,
+      });
+      throw composeBuildScriptError(projectId, command, error, error.stdout, error.stderr);
+    }
+  );
 }
 
 /**
@@ -229,28 +290,26 @@ async function buildProject(req, projectId) {
     // 执行构建：Vite 直接使用 pnpm exec，避免 npm-run 参数分隔影响
     if (typeof buildScript === "string" && buildScript.includes("vite")) {
       const viteArgs = ["exec", "vite", "build", ...buildExtraArgs, "--debug"];
-      const command = `cd ${projectPath} && pnpm ${viteArgs.join(" ")}`;
-      logBuild(projectId, "INFO", "Execute command(direct vite)", { command });
+      // argv 数组 + cwd 执行（不经 shell）：basePath 等参数不会被当作 shell 元字符解释
+      const command = `pnpm ${viteArgs.join(" ")}`;
+      logBuild(projectId, "INFO", "Execute command(direct vite)", { command, cwd: projectPath });
       try {
         log(projectId, "INFO", "Execute build script(direct vite)", {
           command,
           cwd: projectPath,
         });
       } catch (_) {}
-      await new Promise((resolve, reject) => {
-        exec(command, (error, stdout, stderr) => {
-          if (error) {
-            logBuild(projectId, "ERROR", "Execution error", {
-              error: error.message,
-              stderr,
-              stdout,
-            });
-            return reject(composeBuildScriptError(projectId, command, error, stdout, stderr));
-          }
-          logBuild(projectId, "INFO", "Script execution completed", { stdout });
-          resolve(stdout);
+      try {
+        const { stdout } = await runCapture("pnpm", viteArgs, { cwd: projectPath, env: process.env });
+        logBuild(projectId, "INFO", "Script execution completed", { stdout });
+      } catch (error) {
+        logBuild(projectId, "ERROR", "Execution error", {
+          error: error.message,
+          stderr: error.stderr,
+          stdout: error.stdout,
         });
-      });
+        throw composeBuildScriptError(projectId, command, error, error.stdout, error.stderr);
+      }
     } else {
       log(projectId, "INFO", "Start synchronously executing build script", { projectId });
       await runBuildScript(projectId, projectPath, "build", buildExtraArgs);

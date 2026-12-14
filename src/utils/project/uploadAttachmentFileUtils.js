@@ -54,12 +54,17 @@ async function uploadAttachmentFile(
       log(projectId, "INFO", "Create attachment directory", { attachmentsDir });
     }
 
-    // 确定最终的文件名
+    // 确定最终的文件名：只取末段（fileName 来自请求体，含 ../ 时会写出附件目录；
+    // 合法浏览器/Java 侧只传纯文件名，取 basename 对其无影响）
     let finalFileName;
     if (fileName) {
-      finalFileName = fileName;
+      finalFileName = path.basename(String(fileName));
     } else {
-      finalFileName = file.originalname;
+      finalFileName = path.basename(file.originalname);
+    }
+    // basename 后仍为空 / "." / ".." 的是异常输入（如 fileName 仅由分隔符组成），直接报参数错误
+    if (!finalFileName || finalFileName === "." || finalFileName === ".." || finalFileName.includes("\0")) {
+      throw new ValidationError("fileName is invalid", { field: "fileName" });
     }
 
     let finalFilePath = path.join(attachmentsDir, finalFileName);

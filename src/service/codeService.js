@@ -20,7 +20,10 @@ import {
   shouldRestartForSingleFile,
   shouldRestartDevServer,
 } from "../utils/buildJudge/restartJudgeUtils.js";
-import { resolveProjectPath } from "../utils/common/projectPathUtils.js";
+import {
+  resolveProjectPath,
+  resolveBackupZipPaths,
+} from "../utils/common/projectPathUtils.js";
 
 /**
  * 按行对比旧内容与新内容，返回合并后的内容和变更行数
@@ -79,6 +82,28 @@ function replaceContentDirectly(existingContent, newContentStr) {
     return { finalContent: existingContent, changesCount: 0 };
   }
   return { finalContent: newContentStr, changesCount: -1 };
+}
+
+/**
+ * 将客户端提交的相对文件路径解析到项目目录内（specifiedFilesUpdate / allFilesUpdate 共用）。
+ * 去掉前导分隔符后 normalize，再用 resolve 做词法前缀校验：越出项目目录返回 null，由调用方决定跳过还是报错。
+ * @param {string} projectPath 项目根目录
+ * @param {string} rawPath 客户端提交的路径
+ * @returns {{ absPath: string, normalizedPath: string } | null}
+ */
+function resolvePathInProject(projectPath, rawPath) {
+  if (typeof rawPath !== "string") return null;
+  const normalizedPath = path.normalize(rawPath).replace(/^[\/\\]+/, "");
+  const absPath = path.join(projectPath, normalizedPath);
+  const resolvedTargetPath = path.resolve(absPath);
+  const resolvedProjectPath = path.resolve(projectPath);
+  if (
+    resolvedTargetPath !== resolvedProjectPath &&
+    !resolvedTargetPath.startsWith(resolvedProjectPath + path.sep)
+  ) {
+    return null;
+  }
+  return { absPath, normalizedPath };
 }
 
 /**
@@ -165,12 +190,12 @@ async function specifiedFilesUpdate(
   let backupZipPath = "";
   try {
     // 1) 备份
-    const backupDir = path.join(config.UPLOAD_PROJECT_DIR, projectId);
+    // projectId / versionNum 经校验后才拼接备份目录与文件名
+    const { backupDir, zipPath: validatedZipPath } = resolveBackupZipPaths(projectId, versionNum);
+    backupZipPath = validatedZipPath;
     if (!fs.existsSync(backupDir)) {
       fs.mkdirSync(backupDir, { recursive: true });
     }
-    const zipName = `${projectId}-v${versionNum}.zip`;
-    backupZipPath = path.join(backupDir, zipName);
     log(projectId, "DEBUG", "Start backing up project", { projectId, backupZipPath });
     if (!config.GIT_ENABLED) {
       await backupProjectToZip(projectId, projectPath, backupZipPath);
@@ -189,19 +214,16 @@ async function specifiedFilesUpdate(
         const fileName = fileOp.name;
 
         const normalizedPath = path.normalize(fileName).replace(/^[\/\\]+/, "");
-        const targetPath = path.join(projectPath, normalizedPath);
+        const safeTarget = resolvePathInProject(projectPath, fileName);
 
         // 安全检查：确保目标路径在项目目录内
-        const resolvedTargetPath = path.resolve(targetPath);
-        const resolvedProjectPath = path.resolve(projectPath);
-        if (!resolvedTargetPath.startsWith(resolvedProjectPath + path.sep) &&
-            resolvedTargetPath !== resolvedProjectPath) {
+        if (!safeTarget) {
           log(projectId, "WARN", "Unsafe file path, skipping", {
             filePath: normalizedPath,
-            resolvedPath: resolvedTargetPath,
           });
           continue;
         }
+        const targetPath = safeTarget.absPath;
 
         switch (operation) {
           case "create": {
@@ -264,18 +286,16 @@ async function specifiedFilesUpdate(
             }
 
             const normalizedFrom = path.normalize(renameFrom).replace(/^[\/\\]+/, "");
-            const oldPath = path.join(projectPath, normalizedFrom);
-            const resolvedOldPath = path.resolve(oldPath);
+            const safeSource = resolvePathInProject(projectPath, renameFrom);
 
             // 安全检查
-            if (!resolvedOldPath.startsWith(resolvedProjectPath + path.sep) &&
-                resolvedOldPath !== resolvedProjectPath) {
+            if (!safeSource) {
               log(projectId, "WARN", "Unsafe rename source path, skipping", {
                 renameFrom: normalizedFrom,
-                resolvedPath: resolvedOldPath,
               });
               break;
             }
+            const oldPath = safeSource.absPath;
 
             if (fs.existsSync(oldPath)) {
               await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
@@ -401,15 +421,34 @@ async function allFilesUpdate(
     throw new ResourceError("Project does not exist", { projectId });
   }
 
+  // 0) 预检：全量提交是整体同步，任一 name / renameFrom 越出项目目录即整体拒绝，
+  //    在备份与写入之前失败，避免半写状态（合法相对路径全部通过，不受影响）
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    if (!file || typeof file.name !== "string") continue;
+    if (!resolvePathInProject(projectPath, file.name)) {
+      throw new ValidationError("file name is invalid, must stay within project directory", {
+        field: `files[${i}].name`,
+        value: file.name,
+      });
+    }
+    if (file.renameFrom && typeof file.renameFrom === "string" && !resolvePathInProject(projectPath, file.renameFrom)) {
+      throw new ValidationError("renameFrom is invalid, must stay within project directory", {
+        field: `files[${i}].renameFrom`,
+        value: file.renameFrom,
+      });
+    }
+  }
+
   let backupZipPath = "";
   try {
     // 1) 备份
-    const backupDir = path.join(config.UPLOAD_PROJECT_DIR, projectId);
+    // projectId / versionNum 经校验后才拼接备份目录与文件名
+    const { backupDir, zipPath: validatedZipPath } = resolveBackupZipPaths(projectId, versionNum);
+    backupZipPath = validatedZipPath;
     if (!fs.existsSync(backupDir)) {
       fs.mkdirSync(backupDir, { recursive: true });
     }
-    const zipName = `${projectId}-v${versionNum}.zip`;
-    backupZipPath = path.join(backupDir, zipName);
     log(projectId, "DEBUG", "Start backing up project", { projectId, backupZipPath });
     if (!config.GIT_ENABLED) {
       await backupProjectToZip(projectId, projectPath, backupZipPath);
@@ -420,7 +459,15 @@ async function allFilesUpdate(
       log(projectId, "DEBUG", "Start writing files", { projectId, filesCount: files.length });
       for (const file of files) {
         if (!file || typeof file.name !== "string") continue;
-        const targetPath = path.join(projectPath, file.name);
+        // 全量提交是整体同步，路径越界不能像增量那样跳过（会留下不一致状态），直接报错回滚
+        const safeTarget = resolvePathInProject(projectPath, file.name);
+        if (!safeTarget) {
+          throw new ValidationError("file name is invalid, must stay within project directory", {
+            field: "files[].name",
+            value: file.name,
+          });
+        }
+        const targetPath = safeTarget.absPath;
 
         // 处理空目录：确保目录存在
         if (file.isDir === true) {
@@ -435,7 +482,14 @@ async function allFilesUpdate(
 
         // 处理文件重命名：如果存在 renameFrom，需要先重命名原文件
         if (file.renameFrom && typeof file.renameFrom === "string") {
-          const oldPath = path.join(projectPath, file.renameFrom);
+          const safeSource = resolvePathInProject(projectPath, file.renameFrom);
+          if (!safeSource) {
+            throw new ValidationError("renameFrom is invalid, must stay within project directory", {
+              field: "files[].renameFrom",
+              value: file.renameFrom,
+            });
+          }
+          const oldPath = safeSource.absPath;
           if (fs.existsSync(oldPath)) {
             // 确保目标目录存在（跨目录重命名时需要）
             await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
@@ -528,9 +582,11 @@ async function allFilesUpdate(
         config.TRAVERSE_EXCLUDE_DIRS || []
       );
 
-      // 确保前端提交的空目录存在
+      // 确保前端提交的空目录存在（路径已在写入阶段校验过，这里再解析一次保证仍落在项目内）
       for (const dirEntry of dirEntries) {
-        const dirPath = path.join(projectPath, dirEntry.name);
+        const safeDir = resolvePathInProject(projectPath, dirEntry.name);
+        if (!safeDir) continue;
+        const dirPath = safeDir.absPath;
         if (!fs.existsSync(dirPath)) {
           await fs.promises.mkdir(dirPath, { recursive: true });
           log(projectId, "INFO", "Empty directory recreated", {
@@ -612,30 +668,27 @@ async function uploadSingleFile(
     throw new ResourceError("Project does not exist", { projectId });
   }
 
-  // 规范化文件路径，确保是相对路径
+  // 规范化文件路径，确保是相对路径；边界校验走 resolvePathInProject
+  // （按 root + path.sep 前缀比较，拦住 "../app-evil/x" 这类同前缀兄弟目录碰撞）
   const normalizedPath = path.normalize(filePath).replace(/^[\/\\]+/, "");
-  const targetPath = path.join(projectPath, normalizedPath);
-
-  // 安全检查：确保目标路径在项目目录内
-  const resolvedTargetPath = path.resolve(targetPath);
-  const resolvedProjectPath = path.resolve(projectPath);
-  if (!resolvedTargetPath.startsWith(resolvedProjectPath)) {
+  const safeTarget = resolvePathInProject(projectPath, filePath);
+  if (!safeTarget) {
     throw new ValidationError("File path is not safe, cannot exceed project directory", {
       field: "filePath",
       providedPath: filePath,
-      resolvedPath: resolvedTargetPath,
     });
   }
+  const targetPath = safeTarget.absPath;
 
   let backupZipPath = "";
   try {
     // 1) 备份
-    const backupDir = path.join(config.UPLOAD_PROJECT_DIR, projectId);
+    // projectId / versionNum 经校验后才拼接备份目录与文件名
+    const { backupDir, zipPath: validatedZipPath } = resolveBackupZipPaths(projectId, versionNum);
+    backupZipPath = validatedZipPath;
     if (!fs.existsSync(backupDir)) {
       fs.mkdirSync(backupDir, { recursive: true });
     }
-    const zipName = `${projectId}-v${versionNum}.zip`;
-    backupZipPath = path.join(backupDir, zipName);
     log(projectId, "DEBUG", "Start backing up project", { projectId, backupZipPath });
     if (!config.GIT_ENABLED) {
       await backupProjectToZip(projectId, projectPath, backupZipPath);
@@ -673,7 +726,7 @@ async function uploadSingleFile(
       log(projectId, "INFO", "File uploaded successfully", {
         projectId,
         filePath: normalizedPath,
-        targetPath: resolvedTargetPath,
+        targetPath,
         fileSize: file.buffer ? file.buffer.length : 0,
         elapsedMs: Date.now() - startTime,
       });
@@ -695,7 +748,7 @@ async function uploadSingleFile(
             message: "File uploaded and restarted development server successfully",
             projectId,
             filePath: normalizedPath,
-            targetPath: resolvedTargetPath,
+            targetPath,
             fileSize: file.buffer ? file.buffer.length : 0,
             pid: restartResult.pid,
             port: restartResult.port,
@@ -790,10 +843,9 @@ async function rollbackVersion(
     throw new ResourceError("Project does not exist", { projectId });
   }
 
-  // 检查要回滚到的版本的备份文件是否存在
-  const backupDir = path.join(config.UPLOAD_PROJECT_DIR, projectId);
-  const rollbackZipName = `${projectId}-v${rollbackToNum}.zip`;
-  const rollbackZipPath = path.join(backupDir, rollbackZipName);
+  // 检查要回滚到的版本的备份文件是否存在（projectId / 版本号经校验后才拼接路径）
+  const { backupDir } = resolveBackupZipPaths(projectId, versionNum);
+  const rollbackZipPath = resolveBackupZipPaths(projectId, rollbackToNum).zipPath;
   
   if (!fs.existsSync(rollbackZipPath)) {
     log(projectId, "ERROR", "Rollback version backup file does not exist", {
@@ -813,8 +865,7 @@ async function rollbackVersion(
     if (!fs.existsSync(backupDir)) {
       fs.mkdirSync(backupDir, { recursive: true });
     }
-    const currentZipName = `${projectId}-v${versionNum}.zip`;
-    currentBackupZipPath = path.join(backupDir, currentZipName);
+    currentBackupZipPath = resolveBackupZipPaths(projectId, versionNum).zipPath;
     
     // 如果当前版本的备份已存在，跳过备份（避免覆盖）
     if (!fs.existsSync(currentBackupZipPath)) {
@@ -921,12 +972,12 @@ async function uploadBatchFiles(
   let backupZipPath = "";
   try {
     // 1) 备份（只做一次）
-    const backupDir = path.join(config.UPLOAD_PROJECT_DIR, projectId);
+    // projectId / versionNum 经校验后才拼接备份目录与文件名
+    const { backupDir, zipPath: validatedZipPath } = resolveBackupZipPaths(projectId, versionNum);
+    backupZipPath = validatedZipPath;
     if (!fs.existsSync(backupDir)) {
       fs.mkdirSync(backupDir, { recursive: true });
     }
-    const zipName = `${projectId}-v${versionNum}.zip`;
-    backupZipPath = path.join(backupDir, zipName);
     log(projectId, "DEBUG", "Start backing up project", { projectId, backupZipPath });
     if (!config.GIT_ENABLED) {
       await backupProjectToZip(projectId, projectPath, backupZipPath);
@@ -948,17 +999,14 @@ async function uploadBatchFiles(
         continue;
       }
 
-      // 规范化文件路径
+      // 规范化文件路径；边界校验走 resolvePathInProject（root + path.sep 前缀，拦兄弟目录碰撞）
       const normalizedPath = path.normalize(filePath).replace(/^[\/\\]+/, "");
-      const targetPath = path.join(projectPath, normalizedPath);
-
-      // 安全检查
-      const resolvedTargetPath = path.resolve(targetPath);
-      const resolvedProjectPath = path.resolve(projectPath);
-      if (!resolvedTargetPath.startsWith(resolvedProjectPath)) {
-        log(projectId, "WARN", "Skip unsafe file path", { filePath, resolvedTargetPath });
+      const safeTarget = resolvePathInProject(projectPath, filePath);
+      if (!safeTarget) {
+        log(projectId, "WARN", "Skip unsafe file path", { filePath });
         continue;
       }
+      const targetPath = safeTarget.absPath;
 
       // 确保目标目录存在，写入文件
       await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });

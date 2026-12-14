@@ -11,7 +11,9 @@ import { extractZip } from "../common/zipUtils.js";
 import { getFrameworkInfo } from "./frameworkDetectorUtils.js";
 import {
   resolveProjectPath,
+  resolveBackupZipPaths,
   shouldUseIsolationPath,
+  assertSafeSegment,
 } from "../common/projectPathUtils.js";
 
 /**
@@ -263,9 +265,8 @@ async function getProjectContentByVersion(
     throw new ValidationError("Code version must be a number", { field: "codeVersion" });
   }
 
-  // 构建备份文件路径
-  const backupDir = path.join(config.UPLOAD_PROJECT_DIR, projectId);
-  const backupZipPath = path.join(backupDir, `${projectId}-v${versionNum}.zip`);
+  // 构建备份文件路径（projectId 经校验，拦截备份目录穿越）
+  const { zipPath: backupZipPath } = resolveBackupZipPaths(projectId, versionNum);
 
   // 检查备份文件是否存在
   if (!fs.existsSync(backupZipPath)) {
@@ -276,16 +277,17 @@ async function getProjectContentByVersion(
     });
   }
 
-  // 创建临时解压目录
+  // 创建临时解压目录（tenantId / spaceId / projectId 均经单段名校验：
+  // isolationContext 来自 query，此前直接拼接，../../ 可让下方 rm -rf 与解压落到 PROJECT_SOURCE_DIR 之外）
   const tempExtractDir = shouldUseIsolationPath(isolationContext)
     ? path.join(
         config.PROJECT_SOURCE_DIR,
-        String(isolationContext.tenantId),
-        String(isolationContext.spaceId),
+        assertSafeSegment(isolationContext.tenantId, "tenantId"),
+        assertSafeSegment(isolationContext.spaceId, "spaceId"),
         "_his",
-        projectId
+        assertSafeSegment(projectId, "projectId")
       )
-    : path.join(config.PROJECT_SOURCE_DIR, "_his", projectId);
+    : path.join(config.PROJECT_SOURCE_DIR, "_his", assertSafeSegment(projectId, "projectId"));
 
   try {
     // 清理临时目录（如果存在）

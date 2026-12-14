@@ -181,7 +181,6 @@ const config = {
   GIT_ENABLED: process.env.GIT_ENABLED?.toLowerCase() === "true",
   // 全部 git 操作优先使用本机原生 git；仅本机无 git 时回退 isomorphic-git；false 时强制 isomorphic-git
   GIT_USE_NATIVE: process.env.GIT_USE_NATIVE?.toLowerCase() === "false" ? false : true,
-  BASH_PATH: process.env.BASH_PATH || "",
   ZIP_WORKSPACE_EXCLUDE: process.env.ZIP_WORKSPACE_EXCLUDE
     ? process.env.ZIP_WORKSPACE_EXCLUDE.split(",")
         .map((s) => s.trim())

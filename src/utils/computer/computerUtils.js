@@ -1,6 +1,5 @@
 import fs from "fs";
 import path from "path";
-import { exec } from "child_process";
 import spawn from "cross-spawn";
 import archiver from "archiver";
 import config from "../../appConfig/index.js";
@@ -2191,71 +2190,6 @@ async function initProjectTemplate(userId, cId, file, enableGit, service = null)
 }
 
 /**
- * 在沙箱工作空间中执行命令
- * @param {string|number} userId
- * @param {string|number} cId
- * @param {string} command 要执行的命令
- * @returns {Promise<{stdout: string, stderr: string, exitCode: number}>}
- */
-async function executeCommand(userId, cId, command, service = null) {
-  if (!userId) {
-    throw new ValidationError("userId cannot be empty", { field: "userId" });
-  }
-  if (!cId) {
-    throw new ValidationError("cId cannot be empty", { field: "cId" });
-  }
-  if (!command || typeof command !== "string" || !command.trim()) {
-    throw new ValidationError("command cannot be empty", { field: "command" });
-  }
-
-  const workDir = await ensureWorkspaceDir(service, userId, cId, "computer");
-
-  if (!fs.existsSync(workDir)) {
-    throw new ValidationError("workspace directory does not exist", {
-      field: "workDir",
-      workDir,
-    });
-  }
-
-  const logId = `computer:${userId}:${cId}`;
-  log(logId, "INFO", "Execute command in workspace", {
-    userId,
-    cId,
-    workDir,
-    command,
-  });
-
-  const timeoutMs = 10 * 60 * 1000; // 10 minutes
-
-  const execOptions = { cwd: workDir, timeout: timeoutMs, maxBuffer: 50 * 1024 * 1024 };
-  if (config.BASH_PATH) {
-    execOptions.shell = config.BASH_PATH;
-  }
-
-  return new Promise((resolve, reject) => {
-    exec(
-      command,
-      execOptions,
-      (error, stdout, stderr) => {
-        const exitCode = error ? (error.killed ? -1 : (error.code || 1)) : 0;
-        const resolvedStderr = error && error.killed
-          ? (stderr || "") + `\nCommand timed out after ${timeoutMs / 1000}s`
-          : stderr || "";
-        log(logId, "INFO", "Execute command completed", {
-          userId,
-          cId,
-          exitCode,
-          killed: error ? error.killed : false,
-          stdoutLength: stdout ? stdout.length : 0,
-          stderrLength: resolvedStderr.length,
-        });
-        resolve({ stdout: stdout || "", stderr: resolvedStderr, exitCode });
-      }
-    );
-  });
-}
-
-/**
  * 打包工作空间文件为 zip
  * 参照 downloadAllFiles 的 archiver 模式，用 archive.directory 过滤排除目录
  * @param {string|number} userId
@@ -3038,7 +2972,7 @@ async function installProjectDependencies(userId, cId, programmingLanguage, serv
   };
 }
 
-export { createWorkspace, pushSkillsToWorkspace, initProjectTemplate, executeCommand, deleteWorkspace,
+export { createWorkspace, pushSkillsToWorkspace, initProjectTemplate, deleteWorkspace,
   zipWorkspace, buildAgentPackage, cleanupBuildArtifacts, installProjectDependencies, };
 
 

@@ -6,6 +6,7 @@ import config from "../../appConfig/index.js";
 import { log } from "../log/logUtils.js";
 import { FileError } from "../error/errorHandler.js";
 import { sanitizeSensitivePaths } from "../common/sensitiveUtils.js";
+import { assertSafeSegment } from "../common/projectPathUtils.js";
 
 /**
  * 按排除规则将目录复制到目标目录
@@ -44,7 +45,8 @@ async function copyDirectoryFiltered(srcDir, destDir) {
  */
 async function backupProjectToZip(projectId, projectPath, outZipPath) {
   const startTime = Date.now();
-  const tempBase = path.join(config.UPLOAD_PROJECT_DIR, projectId);
+  // projectId 直接拼进 UPLOAD_PROJECT_DIR 建 temp 目录，先校验为单段名
+  const tempBase = path.join(config.UPLOAD_PROJECT_DIR, assertSafeSegment(projectId, "projectId"));
   if (!fs.existsSync(tempBase)) {
     fs.mkdirSync(tempBase, { recursive: true });
   }

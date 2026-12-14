@@ -21,7 +21,12 @@ import {
 } from "../utils/project/backupUtils.js";
 import { createPnpmNpmrc } from "../utils/common/npmrcUtils.js";
 import { copyNodeModulesFromCache } from "../utils/common/templateCacheUtils.js";
-import { resolveProjectPath } from "../utils/common/projectPathUtils.js";
+import {
+  resolveProjectPath,
+  assertSafeSegment,
+  assertVersionNumber,
+  resolveBackupZipPaths,
+} from "../utils/common/projectPathUtils.js";
 import {
   ensurePrimaryAgentDirs,
   syncAgents,
@@ -320,13 +325,11 @@ async function uploadProject(
       // 目录非空，需要备份当前项目
       log(projectId, "INFO", `Project directory is not empty, starting to backup current version`, { projectId });
 
-      // 检查是否已存在 codeVersion-1 的备份
+      // 检查是否已存在 codeVersion-1 的备份（与原逻辑完全一致：parseInt(codeVersion)-1，
+      // 非数字时 assertVersionNumber 抛错——原代码也会在 backupProjectOfVersion 内以同样理由抛错）
+      assertVersionNumber(codeVersion, "codeVersion");
       const prevVersion = parseInt(codeVersion) - 1;
-      const backupDir = path.join(config.UPLOAD_PROJECT_DIR, projectId);
-      const backupZipPath = path.join(
-        backupDir,
-        `${projectId}-v${prevVersion}.zip`
-      );
+      const { zipPath: backupZipPath } = resolveBackupZipPaths(projectId, prevVersion);
 
       if (!fs.existsSync(backupZipPath)) {
         // 备份当前项目（Git 启用时跳过 zip 备份）
@@ -478,12 +481,7 @@ async function backupProjectOfVersion(projectId, codeVersion, isolationContext =
       field: "codeVersion",
     });
   }
-  const versionNum = Number(codeVersion);
-  if (!Number.isFinite(versionNum)) {
-    throw new ValidationError("codeVersion must be a number", {
-      field: "codeVersion",
-    });
-  }
+  const versionNum = assertVersionNumber(codeVersion, "codeVersion");
 
   const projectPath = resolveProjectPath(projectId, isolationContext);
   if (!fs.existsSync(projectPath)) {
@@ -491,13 +489,10 @@ async function backupProjectOfVersion(projectId, codeVersion, isolationContext =
   }
 
   // 构建zip文件路径
-  const backupDir = path.join(config.UPLOAD_PROJECT_DIR, projectId);
+  const { backupDir, zipPath: outZipPath } = resolveBackupZipPaths(projectId, versionNum);
   if (!fs.existsSync(backupDir)) {
     fs.mkdirSync(backupDir, { recursive: true });
   }
-
-  const zipName = `${projectId}-v${versionNum}.zip`;
-  const outZipPath = path.join(backupDir, zipName);
 
   // 进行备份
   log(projectId, "DEBUG", "Start backing up project to zip", { projectId, versionNum, outZipPath });
@@ -522,18 +517,17 @@ async function handleFileUpload(projectId, codeVersion, file) {
     throw new ValidationError("Please upload a zip file", { field: "zipFile" });
   }
 
-  // 创建项目目录
-  const projectPath = path.join(config.UPLOAD_PROJECT_DIR, projectId);
+  // 创建项目目录（projectId / codeVersion 经校验后才参与路径与文件名拼接）
+  const { backupDir: projectPath, zipPath: projectFilePath } = resolveBackupZipPaths(
+    projectId,
+    codeVersion
+  );
   if (!fs.existsSync(projectPath)) {
     fs.mkdirSync(projectPath, { recursive: true });
   }
 
   // 将文件从临时目录移动到项目目录
   const tempFilePath = file.path;
-  const projectFilePath = path.join(
-    projectPath,
-    `${projectId}-v${codeVersion}.zip`
-  );
 
   try {
     try {
@@ -990,6 +984,8 @@ async function deleteProject(projectId, pid, req, isolationContext = {}) {
   if (!projectId) {
     throw new ValidationError("Project ID cannot be empty", { field: "projectId" });
   }
+  // projectId 直接拼进三个根目录后 rm -rf，必须先确认是单段名（否则 ../ 可删任意目录）
+  const safeProjectId = assertSafeSegment(projectId, "projectId");
 
   // 使用特殊的日志标识符，避免日志输出到项目目录
   const logId = null;
@@ -1025,12 +1021,12 @@ async function deleteProject(projectId, pid, req, isolationContext = {}) {
       }
     }
 
-    // 2. 删除项目相关目录
+    // 2. 删除项目相关目录（projectId 已校验为单段名，不会越出各自根目录）
     const directoriesToDelete = [
-      path.join(config.UPLOAD_PROJECT_DIR, projectId),
-      resolveProjectPath(projectId, isolationContext),
-      path.join(config.DIST_TARGET_DIR, projectId),
-      path.join(config.LOG_BASE_DIR, projectId),
+      path.join(config.UPLOAD_PROJECT_DIR, safeProjectId),
+      resolveProjectPath(safeProjectId, isolationContext),
+      path.join(config.DIST_TARGET_DIR, safeProjectId),
+      path.join(config.LOG_BASE_DIR, safeProjectId),
     ];
 
     const deletedDirs = [];
@@ -1128,21 +1124,14 @@ async function exportProject(
       field: "codeVersion",
     });
   }
-  const versionNum = Number(codeVersion);
-  if (!Number.isFinite(versionNum)) {
-    throw new ValidationError("codeVersion must be a number", {
-      field: "codeVersion",
-    });
-  }
+  const versionNum = assertVersionNumber(codeVersion, "codeVersion");
 
   const projectPath = resolveProjectPath(projectId, isolationContext);
   if (!fs.existsSync(projectPath)) {
     throw new ResourceError("Project does not exist", { projectId });
   }
 
-  const backupDir = path.join(config.UPLOAD_PROJECT_DIR, projectId);
-  const zipName = `${projectId}-v${versionNum}.zip`;
-  const zipPath = path.join(backupDir, zipName);
+  const { zipPath } = resolveBackupZipPaths(projectId, versionNum);
 
   // 如果导出类型不是LATEST，直接查找现成的zip包返回
   if (exportType !== "LATEST") {

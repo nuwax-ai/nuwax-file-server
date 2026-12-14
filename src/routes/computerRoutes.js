@@ -5,7 +5,7 @@ import path from "path";
 import { ValidationError, asyncHandler } from "../utils/error/errorHandler.js";
 import { log } from "../utils/log/logUtils.js";
 import config from "../appConfig/index.js";
-import { createWorkspace, pushSkillsToWorkspace, initProjectTemplate, installProjectDependencies, executeCommand, deleteWorkspace, zipWorkspace, buildAgentPackage, cleanupBuildArtifacts, } from "../utils/computer/computerUtils.js";
+import { createWorkspace, pushSkillsToWorkspace, initProjectTemplate, installProjectDependencies, deleteWorkspace, zipWorkspace, buildAgentPackage, cleanupBuildArtifacts, } from "../utils/computer/computerUtils.js";
 import {
   getFileList,
   getFileMeta,
@@ -20,6 +20,7 @@ import {
   importProject,
 } from "../utils/computer/computerFileUtils.js";
 import { resolveServiceContext } from "../utils/computer/workspaceContext.js";
+import { assertSafeSegment } from "../utils/common/projectPathUtils.js";
 import { listFsRoots, listFsChildren, createFsDirectory, renameFsDirectory } from "../utils/computer/fsBrowserUtils.js";
 import { trackMulterTempPath, cleanupMulterFiles } from "../utils/common/multerCleanup.js";
 
@@ -45,6 +46,7 @@ const upload = multer({
             : "";
 
         let tmpUploadDir;
+        // appId / userId / cId 直接拼进 .tmp 目录路径，按单段名校验（拦截 ../../ 在任意位置建 .tmp 目录）
         if (workspaceType === "userapp" && appId) {
           const baseDir = config.USERAPP_WORKSPACE_DIR;
           if (!baseDir) {
@@ -52,7 +54,7 @@ const upload = multer({
               new Error("USERAPP_WORKSPACE_DIR is not configured, cannot determine upload temporary directory")
             );
           }
-          tmpUploadDir = path.join(baseDir, String(appId), ".tmp");
+          tmpUploadDir = path.join(baseDir, assertSafeSegment(appId, "appId"), ".tmp");
         } else {
           const baseDir = config.COMPUTER_WORKSPACE_DIR;
           if (!baseDir) {
@@ -64,8 +66,8 @@ const upload = multer({
           const cId = req.body?.cId || "unknown";
           tmpUploadDir = path.join(
             baseDir,
-            String(userId),
-            String(cId),
+            assertSafeSegment(userId, "userId"),
+            assertSafeSegment(cId, "cId"),
             ".tmp"
           );
         }
@@ -697,23 +699,6 @@ const routes = [
 
       archive.pipe(res);
       archive.finalize();
-    }),
-  },
-  {
-    path: "/execute-command",
-    method: "post",
-    handler: asyncHandler(async (req, res) => {
-      const { userId, cId, command } = req.body || {};
-      const logId = `computer:${userId}:${cId}`;
-
-      log(logId, "INFO", "Execute command request", {
-        userId,
-        cId,
-        command,
-      });
-
-      const result = await executeCommand(userId, cId, command, resolveServiceContext(req));
-      res.status(200).json({ success: true, ...result });
     }),
   },
   {

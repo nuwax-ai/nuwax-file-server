@@ -241,11 +241,18 @@ const LEADING_SEP_RE = process.platform === "win32" ? /^[\/\\]+/ : /^\/+/;
  * realpath 级根边界判定：fullPath 与 rootDir 均经 fs.realpath 解析路径上全部符号链接
  * （含目录链接中段、链式链接）后比较是否越出根。比字面/readlink 单级判定强：
  * "link -> /etc 后 filePath=link/passwd" 这类路径中段逃逸也拦得住。
- * realpath 失败（路径不存在等）按未越界返回 false，由调用方常规逻辑兜底。
+ * 根目录本身解析失败（不存在）按越界返回 true：根不存在时无从界定边界，字面路径
+ * 经 path.join 吞掉 .. 后已是根外的规范路径，放行即等于任意文件读。
+ * fullPath 不存在（尚未写入的新文件等）仍按未越界返回 false，由调用方常规逻辑兜底。
  */
 async function escapesRoot(rootDir, fullPath) {
+  let realRoot;
   try {
-    const realRoot = await fs.promises.realpath(rootDir);
+    realRoot = await fs.promises.realpath(rootDir);
+  } catch {
+    return true;
+  }
+  try {
     const realPath = await fs.promises.realpath(fullPath);
     return realPath !== realRoot && !realPath.startsWith(realRoot + path.sep);
   } catch {

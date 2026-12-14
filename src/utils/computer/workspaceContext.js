@@ -3,6 +3,7 @@ import path from "path";
 import config from "../../appConfig/index.js";
 import { log } from "../log/logUtils.js";
 import { ValidationError } from "../error/errorHandler.js";
+import { assertSafeSegment } from "../common/projectPathUtils.js";
 
 /**
  * 工作空间项目上下文：按项目类型 + appId 定位工作空间。
@@ -75,7 +76,9 @@ export function resolveServiceContext(req) {
       field: "appId",
     });
   }
-  if (isUserApp && !isValidAppId(appId)) {
+  // userApp 与 normalProject 的 appId 都直接拼进路径（{root}/{appId}、{root}/{userId}/normalProject/{appId}），
+  // 此前只对 userApp 校验，normalProject 可用 ../../ 切到其他用户工作区
+  if ((isUserApp || isNormalProject) && !isValidAppId(appId)) {
     throw new ValidationError("appId contains illegal path segments", {
       field: "appId",
     });
@@ -169,20 +172,31 @@ export function resolveWorkspaceRoot(service) {
 /**
  * 计算工作空间目录（纯路径计算，不创建、不校验根目录存在）。
  * 传入 workspacePath 时直接使用该目录（优先认传入），替代按类型定位的默认规则。
+ * userId / cId / appId 直接作为路径段参与拼接，统一按单段名校验：此前为 .. 时可把根目录
+ * 抬到 COMPUTER_WORKSPACE_DIR 父目录，进而 rm -rf / 读写出所有用户的工作区。
  */
 export function resolveWorkspaceDir(service, userId, cId) {
   if (service?.workspacePath) {
     return service.workspacePath;
   }
   if (service?.isUserApp) {
-    return path.join(resolveWorkspaceRoot(service), String(service.appId));
+    return path.join(resolveWorkspaceRoot(service), assertSafeSegment(service.appId, "appId"));
   }
   // 常规项目（主容器）：{root}/{userId}/normalProject/{projectId}（projectId 复用 appId 参数）。
   if (service?.isNormalProject) {
-    return path.join(config.COMPUTER_WORKSPACE_DIR, String(userId), "normalProject", String(service.appId));
+    return path.join(
+      config.COMPUTER_WORKSPACE_DIR,
+      assertSafeSegment(userId, "userId"),
+      "normalProject",
+      assertSafeSegment(service.appId, "appId")
+    );
   }
   // 通用智能体 / pageapp（主容器）
-  return path.join(config.COMPUTER_WORKSPACE_DIR, String(userId), String(cId));
+  return path.join(
+    config.COMPUTER_WORKSPACE_DIR,
+    assertSafeSegment(userId, "userId"),
+    assertSafeSegment(cId, "cId")
+  );
 }
 
 /**
