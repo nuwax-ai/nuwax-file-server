@@ -13,6 +13,11 @@ import { assertSafeSegment } from "../common/projectPathUtils.js";
  *   - normalProject（常规项目，主容器）：{COMPUTER_WORKSPACE_DIR}/{userId}/normalProject/{projectId}
  *   - taskAgent（通用智能体，主容器）：{COMPUTER_WORKSPACE_DIR}/{userId}/{cId}
  *   - pageapp：沿用 {COMPUTER_WORKSPACE_DIR}/{userId}/{cId}
+ *
+ * 两种卷形态（判定见 computerUserRoot）：
+ *   - 共享卷形态：上面的 {userId} 层存在，所有用户在同一个根下；
+ *   - 单用户卷形态（RCODER_AGENT_BOUND_USER_ID 非空，rcoder 为 per-agent 卷的 agent 容器注入）：
+ *     {COMPUTER_WORKSPACE_DIR} 就是该用户的家目录，没有 {userId} 这一层。
  * - workspacePath 仅做格式校验（绝对路径、无 . / .. 穿越片段、无非法字符），不限制根目录范围。
  *
  * 项目类型来源（工作空间定位用 workspaceType）：header x-workspace-type 优先，
@@ -170,6 +175,41 @@ export function resolveWorkspaceRoot(service) {
 }
 
 /**
+ * 是否处于单用户卷形态：rcoder 为 per-agent 卷的 agent 容器注入 RCODER_AGENT_BOUND_USER_ID，
+ * 去掉首尾空白后非空即成立；未设置即共享卷形态。与 Rust 版 file-server 用同一个判定。
+ * @returns {boolean}
+ */
+export function isSingleUserVolume() {
+  return Boolean(config.RCODER_AGENT_BOUND_USER_ID);
+}
+
+/**
+ * computer 域的用户根目录（纯路径计算，不创建）。
+ *
+ * - 共享卷形态：{COMPUTER_WORKSPACE_DIR}/{userId}
+ * - 单用户卷形态：{COMPUTER_WORKSPACE_DIR}。此时请求里的 userId 必须等于卷属主，不等即拒绝：
+ *   请求落错了容器，继续解析会读写到别的树。
+ *
+ * 与 Rust 版 file-server 的 LocalWorkspaceResolver 同一判定、同一文案。
+ * @param {string|number} userId
+ * @returns {string} 用户根目录
+ * @throws {ValidationError} 单用户卷形态下 userId 与卷属主不一致
+ */
+export function computerUserRoot(userId) {
+  const owner = config.RCODER_AGENT_BOUND_USER_ID;
+  if (owner) {
+    if (String(userId) !== owner) {
+      throw new ValidationError(
+        `userId '${userId}' does not match the volume owner`,
+        { field: "userId" }
+      );
+    }
+    return config.COMPUTER_WORKSPACE_DIR;
+  }
+  return path.join(config.COMPUTER_WORKSPACE_DIR, String(userId));
+}
+
+/**
  * 计算工作空间目录（纯路径计算，不创建、不校验根目录存在）。
  * 传入 workspacePath 时直接使用该目录（优先认传入），替代按类型定位的默认规则。
  * userId / cId / appId 直接作为路径段参与拼接，统一按单段名校验：此前为 .. 时可把根目录
@@ -182,21 +222,15 @@ export function resolveWorkspaceDir(service, userId, cId) {
   if (service?.isUserApp) {
     return path.join(resolveWorkspaceRoot(service), assertSafeSegment(service.appId, "appId"));
   }
-  // 常规项目（主容器）：{root}/{userId}/normalProject/{projectId}（projectId 复用 appId 参数）。
+  // userId 作为路径段（共享卷形态）须为单段名；单用户卷形态下 computerUserRoot 只做属主比对、不拼接 userId，
+  // 校验交给它（属主 id 的形态由部署方决定，不在此按路径段规则拒绝）
+  const userRoot = computerUserRoot(isSingleUserVolume() ? userId : assertSafeSegment(userId, "userId"));
+  // 常规项目：{userRoot}/normalProject/{projectId}（projectId 复用 appId 参数）。
   if (service?.isNormalProject) {
-    return path.join(
-      config.COMPUTER_WORKSPACE_DIR,
-      assertSafeSegment(userId, "userId"),
-      "normalProject",
-      assertSafeSegment(service.appId, "appId")
-    );
+    return path.join(userRoot, "normalProject", assertSafeSegment(service.appId, "appId"));
   }
-  // 通用智能体 / pageapp（主容器）
-  return path.join(
-    config.COMPUTER_WORKSPACE_DIR,
-    assertSafeSegment(userId, "userId"),
-    assertSafeSegment(cId, "cId")
-  );
+  // 通用智能体 / pageapp
+  return path.join(userRoot, assertSafeSegment(cId, "cId"));
 }
 
 /**

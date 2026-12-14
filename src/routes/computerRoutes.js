@@ -19,7 +19,7 @@ import {
   getLatestLogs,
   importProject,
 } from "../utils/computer/computerFileUtils.js";
-import { resolveServiceContext } from "../utils/computer/workspaceContext.js";
+import { isSingleUserVolume, resolveServiceContext } from "../utils/computer/workspaceContext.js";
 import { assertSafeSegment } from "../utils/common/projectPathUtils.js";
 import { listFsRoots, listFsChildren, createFsDirectory, renameFsDirectory } from "../utils/computer/fsBrowserUtils.js";
 import { trackMulterTempPath, cleanupMulterFiles } from "../utils/common/multerCleanup.js";
@@ -34,7 +34,8 @@ const upload = multer({
   storage: multer.diskStorage({
     destination: (req, file, cb) => {
       try {
-        // 将临时上传目录放到工作空间下 .tmp（userApp 按 appId，其余按 COMPUTER_WORKSPACE_DIR/<userId>/<cId>）。
+        // 将临时上传目录放到工作空间下 .tmp（userApp 按 appId，其余按 COMPUTER_WORKSPACE_DIR/<userId>/<cId>；
+        // 单用户卷形态没有 <userId> 这一层，按 COMPUTER_WORKSPACE_DIR/<cId>）。
         // header 在 multipart body 解析前即可用，userApp 判断一律取 header x-workspace-type（大小写不敏感）。
         const workspaceType =
           typeof req.headers["x-workspace-type"] === "string"
@@ -64,12 +65,12 @@ const upload = multer({
           }
           const userId = req.body?.userId || "unknown";
           const cId = req.body?.cId || "unknown";
-          tmpUploadDir = path.join(
-            baseDir,
-            assertSafeSegment(userId, "userId"),
-            assertSafeSegment(cId, "cId"),
-            ".tmp"
-          );
+          // 单用户卷形态不做属主校验：这里的 userId 在 multipart body 解析前可能只是占位的 unknown，
+          // 属主校验在 handler 解析工作区时做（computerUserRoot）。
+          // 两种形态下 cId 都是路径段，统一按单段名校验；共享卷形态下 userId 同样是路径段，一并校验。
+          tmpUploadDir = isSingleUserVolume()
+            ? path.join(baseDir, assertSafeSegment(cId, "cId"), ".tmp")
+            : path.join(baseDir, assertSafeSegment(userId, "userId"), assertSafeSegment(cId, "cId"), ".tmp");
         }
 
         if (!fs.existsSync(tmpUploadDir)) {

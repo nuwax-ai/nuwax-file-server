@@ -53,6 +53,23 @@ Files under `src/` are selected based on `NODE_ENV`:
 | `DIST_TARGET_DIR` | — | Build output directory (e.g. served by nginx) |
 | `COMPUTER_WORKSPACE_DIR` | — | “Computer” feature workspace |
 | `COMPUTER_LOG_DIR` | — | “Computer” feature logs |
+| `RCODER_AGENT_BOUND_USER_ID` | — | Owner of a per-agent volume. rcoder injects it into the agent container it creates; a non-empty value switches the computer workspace to the single-user layout (see below) |
+
+#### Computer workspace layout
+
+Whether the `{userId}` level exists under `COMPUTER_WORKSPACE_DIR` depends on where the server runs:
+
+| Form | `RCODER_AGENT_BOUND_USER_ID` | taskAgent / pageApp workspace | normalProject workspace | Agent store |
+| --- | --- | --- | --- | --- |
+| Shared volume (main container, local runs) | unset | `{COMPUTER_WORKSPACE_DIR}/{userId}/{cId}` | `{COMPUTER_WORKSPACE_DIR}/{userId}/normalProject/{projectId}` | `{COMPUTER_WORKSPACE_DIR}/{userId}/.agent-store/{agentId}` |
+| Per-agent volume (agent container created by rcoder for RBD) | owner's user id | `{COMPUTER_WORKSPACE_DIR}/{cId}` | `{COMPUTER_WORKSPACE_DIR}/normalProject/{projectId}` | `{COMPUTER_WORKSPACE_DIR}/.agent-store/{agentId}` |
+
+Rules of the single-user form:
+
+- The value is trimmed; empty or unset means the shared-volume layout, i.e. today's behaviour.
+- The `userId` of a request has to equal the owner. Anything else is rejected with `400` and `userId '…' does not match the volume owner`.
+- Setting it while `COMPUTER_WORKSPACE_DIR` is empty is a startup error.
+- The name and meaning are shared with the Rust implementation of the file server. Change one side only and the two disagree about where a user's files are.
 
 ### Build
 

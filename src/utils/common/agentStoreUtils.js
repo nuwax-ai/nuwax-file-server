@@ -3,7 +3,7 @@ import path from "path";
 import config from "../../appConfig/index.js";
 import { log } from "../log/logUtils.js";
 import { ValidationError } from "../error/errorHandler.js";
-import { resolveWorkspaceRoot } from "../computer/workspaceContext.js";
+import { computerUserRoot, resolveWorkspaceRoot } from "../computer/workspaceContext.js";
 
 const DYNAMIC_ADD_LOCK = ".dynamic_add.lock";
 const SYNC_LOCK_NAME = ".sync.lock";
@@ -12,9 +12,10 @@ const SYNC_LOCK_STALE_MS = 5 * 60 * 1000;
 
 /**
  * 智能体级实体存储目录（按项目类型）：
- * - taskAgent / normalProject：{COMPUTER_WORKSPACE_DIR}/{userId}/.agent-store/{agentId}
+ * - taskAgent / normalProject：{用户根}/.agent-store/{agentId}
  *   （每会话独立工作区，单 agent 无共享冲突，无 manifest；normalProject 共享工作区由
- *   np-{projectId}/ 协调目录下的 manifest 管理视图）
+ *   np-{projectId}/ 协调目录下的 manifest 管理视图。用户根见 computerUserRoot：共享卷形态
+ *   是 {COMPUTER_WORKSPACE_DIR}/{userId}，单用户卷形态是 {COMPUTER_WORKSPACE_DIR}）
  * - userapp：随工作区就近放置 {工作区}/.agent-store/{agentId}
  *   （工作区 = 默认 {USERAPP_WORKSPACE_DIR}/{appId} = 容器 /home/user/{appId}，或用户绑定的
  *   自定义路径挂载到同一容器路径；store 在工作区内部，宿主/容器两视角同构，自定义目录不破坏布局）
@@ -25,7 +26,7 @@ const MANIFEST_FILE = "manifest.json";
 /**
  * 项目级协调目录（共享工作区专用）：仅存放 manifest.json 引用表与 .view.lock 视图锁，
  * 不存放技能实体——同一 agent 的技能实体全局一份（见 getAgentStorePath），跨项目复用。
- * - normalProject：{COMPUTER_WORKSPACE_DIR}/{userId}/.agent-store/np-{projectId}/
+ * - normalProject：{用户根}/.agent-store/np-{projectId}/（用户根见 computerUserRoot）
  * - userapp：{USERAPP_WORKSPACE_DIR}/.agent-store/{appId}/（挂载点内，两视角相对链可解析）
  * - taskAgent 每会话独立工作区，无共享冲突，返回 null
  */
@@ -40,11 +41,10 @@ function getProjectStoreRoot(userId, service = null) {
     }
     return path.join(resolveWorkspaceRoot(service), ".agent-store", String(service.appId));
   }
-  // normalProject：工作区与实体 store 均按 {CWS}/{userId} 分用户，协调目录同层，
+  // normalProject：工作区与实体 store 均按用户根分用户（见 computerUserRoot），协调目录同层，
   // 避免不同用户的同名项目 manifest 互相干扰
   if (service?.isNormalProject && service?.appId) {
-    const root = resolveWorkspaceRoot(service);
-    return path.join(root, String(userId), ".agent-store", `np-${service.appId}`);
+    return path.join(computerUserRoot(userId), ".agent-store", `np-${service.appId}`);
   }
   return null;
 }
@@ -54,7 +54,7 @@ function getProjectStoreRoot(userId, service = null) {
  * - userapp：随工作区就近放置 {工作区}/.agent-store/{agentId}/（工作区 = 默认 {UWS}/{appId} =
  *   容器 /home/user/{appId}，或用户绑定的自定义路径；store 在工作区内部，两视角同构）。
  *   每个 app 一份实体——userapp 独立容器，app 间隔离；workspacePath 缺失时回落全局布局
- * - taskAgent 与 normalProject：{COMPUTER_WORKSPACE_DIR}/{userId}/.agent-store/{agentId}/——
+ * - taskAgent 与 normalProject：{用户根}/.agent-store/{agentId}/（用户根见 computerUserRoot）——
  *   常规项目复用通用智能体的同一子树（同一智能体实体一份，不同项目/会话的 prune keep 清单
  *   均为该智能体的固定配置技能集，幂等无冲突）；工作区深度不同（{userId}/{cId} vs
  *   {userId}/normalProject/{pid}），技能链相对路径由 path.relative 按实际深度计算
@@ -70,7 +70,7 @@ function getAgentStorePath(userId, agentId, service = null) {
       field: "COMPUTER_WORKSPACE_DIR",
     });
   }
-  return path.join(workspaceRoot, String(userId), ".agent-store", String(agentId));
+  return path.join(computerUserRoot(userId), ".agent-store", String(agentId));
 }
 
 /**

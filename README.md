@@ -125,6 +125,7 @@ nuwax-file-server start --env production --port 60000 \
 | `LOG_BASE_DIR` | Log directory root |
 | `COMPUTER_WORKSPACE_DIR` | “Computer” workspace |
 | `COMPUTER_LOG_DIR` | “Computer” logs |
+| `RCODER_AGENT_BOUND_USER_ID` | Owner of a per-agent volume; non-empty switches the computer workspace to the single-user layout |
 
 More options and scenarios: [Environment variables](./docs/ENV.md)
 
