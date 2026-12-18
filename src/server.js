@@ -7,6 +7,7 @@ import { log, logger } from "./utils/log/logUtils.js";
 import logCacheManager from "./utils/log/logCacheManager.js";
 import { errorHandler, notFoundHandler } from "./utils/error/errorHandler.js";
 import router from "./routes/router.js";
+import { sandboxFileBodyLimit } from "./routes/sandboxFileRoutes.js";
 import { cleanupInitProjectOnStartup } from "./utils/project/initProjectCleanupUtils.js";
 import { resolveServiceContext, resolveWorkspaceDir } from "./utils/computer/workspaceContext.js";
 import { escapesRoot } from "./utils/computer/computerFileUtils.js";
@@ -17,6 +18,9 @@ import fs from "fs";
 import fsp from "fs/promises";
 
 const app = express();
+
+// 沙箱文件管理 JSON 体上限须在全局 express.json（limit 2000mb）之前拦截，否则超大 /content 体已被整体读进内存
+app.use("/api/sandbox-files", sandboxFileBodyLimit);
 
 // 解析 JSON 请求体，使用 json-bigint 处理大整数
 app.use(
@@ -266,6 +270,16 @@ const server = app.listen(config.PORT, async () => {
     startScheduler();
   } catch (error) {
     log("default", "ERROR", `pnpm prune scheduled task failed to start: ${error.message}`);
+  }
+
+  // 沙箱文件管理根目录存在性提示（不自动创建：/home/user 由容器镜像提供，缺失多为配置错误；
+  // /api/sandbox-files 在根缺失期间 list 返回空、写操作报"目录不存在"）
+  try {
+    if (!fs.existsSync(config.SANDBOX_FILE_ROOT_DIR)) {
+      log("default", "WARN", `SANDBOX_FILE_ROOT_DIR does not exist: ${config.SANDBOX_FILE_ROOT_DIR}`);
+    }
+  } catch (error) {
+    log("default", "WARN", `SANDBOX_FILE_ROOT_DIR check failed: ${error.message}`);
   }
 });
 

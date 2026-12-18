@@ -13,7 +13,7 @@ import { log } from "../log/logUtils.js";
  */
 
 /** 分隔符统一为 / 并折叠连续分隔符（保留 UNC 的前导 //） */
-function toDisplayPath(p) {
+export function toDisplayPath(p) {
   const unc = p.startsWith("\\\\") || p.startsWith("//");
   let s = String(p).replace(/\\/g, "/").replace(/\/{2,}/g, "/");
   if (unc) {
@@ -76,8 +76,9 @@ function validateAbsolutePath(dirPath, field = "path") {
  * 长度上限 255 为近似护栏（UTF-16 码元计数）：文件系统真实上限按字节计（ext4/APFS 均 255 字节，
  * 与 UTF-16 计数不严格相等），超限名由 OS 报 ENAMETOOLONG 兜底进
  * "cannot create/rename directory" 分支，不做更精确的字节数校验。
+ * 沙箱文件管理（sandboxFileUtils）的 mkdir / rename / 上传文件名共用本规则。
  */
-function validateEntryName(name, field) {
+export function validateEntryName(name, field) {
   const value = String(name ?? "");
   if (!value.trim() || value.includes("\0")) {
     throw new ValidationError(`${field} is required`, { field });

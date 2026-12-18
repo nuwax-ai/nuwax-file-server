@@ -100,6 +100,21 @@ Rules of the single-user form:
 | `INLINE_IMAGE_EXTENSIONS` | `.png,.jpg,.jpeg,.gif,.bmp,.svg,.ico,.webp,.avif` | Image extensions eligible for inline serving |
 | `TOP_LEVEL_NOISE_PATTERNS` | `__MACOSX,Thumbs.db,node_modules,.pnpm-store,.attachments` | Comma-separated noise patterns for top-level flattening after unzip |
 
+### Sandbox file manager
+
+Used by `/api/sandbox-files` (cloud computer file manager). All `path` parameters are relative to the root; nothing outside the root is reachable. file-server performs no authentication for this module (same as every other route): `x-api-key` is validated at the container entry layer and sandbox ownership at the Java gateway; operations must keep the port reachable only from the internal network.
+
+| Variable | Default | Description |
+| -------- | ------- | ----------- |
+| `SANDBOX_FILE_ROOT_DIR` | `/home/user` | Management root (resolved to an absolute path). Same default for cloud sandbox containers and personal machines; the server logs a warning at startup if it does not exist |
+| `SANDBOX_FILE_UPLOAD_MAX_BYTES` | `DOWNLOAD_MAX_FILE_SIZE_BYTES`, else 5 GiB | Max single upload size (bytes). Enforced per request by multer |
+| `SANDBOX_FILE_UPLOAD_MAX_COUNT` | `20` | Max files per upload request (folder uploads count every file inside) |
+| `SANDBOX_FILE_DOWNLOAD_MAX_BYTES` | `DOWNLOAD_MAX_FILE_SIZE_BYTES`, else 5 GiB | Max total size (bytes) of a directory / multi-select zip download |
+| `SANDBOX_FILE_CONTENT_MAX_BYTES` | `MAX_INLINE_FILE_SIZE_BYTES`, else 1 MiB | Max file size (bytes) for text preview / edit (`/content`). Also caps JSON request bodies of the module before the global 2000 MB parser: limit = max(4 × this value, 4 MB) → `413 TOO_LARGE`; multipart uploads are not affected |
+| `SANDBOX_FILE_CONFLICT_POLICY` | `reject` | Same-name conflict policy for upload / move / copy: `reject`, `overwrite`, `rename` (`name (2).ext`). Invalid values fail at startup; requests may override per call |
+| `SANDBOX_FILE_PROTECTED_ENTRIES` | `.tmp,.logs,.claude,.agents,.nuwax-harness,.opencode,.agent-store` | Comma-separated entry names (matched at any depth) that are hidden and off-limits to the file manager: cannot be deleted / renamed / moved / written into, nor read (`list` into, `stat`, `download`, `content`, `search` start → `PROTECTED`). Upload staging lives in `.tmp/uploads` |
+| `SANDBOX_FILE_LIST_MAX_ENTRIES` | `2000` | Max entries returned per directory listing (`truncated=true` beyond it; `counts` still cover the whole directory) |
+
 ### pnpm prune scheduler
 
 | Variable | Default | Description |
@@ -442,6 +457,8 @@ PROJECT_SOURCE_DIR=/app/project_workspace
 DIST_TARGET_DIR=/app/project_nginx
 COMPUTER_WORKSPACE_DIR=/app/computer-project-workspace
 COMPUTER_LOG_DIR=/app/logs/computer_logs
+# Sandbox file manager root (/api/sandbox-files); see src/env.production for the full set of SANDBOX_FILE_* knobs
+SANDBOX_FILE_ROOT_DIR=/home/user
 
 # ==================== Build ====================
 MAX_BUILD_CONCURRENCY=20

@@ -43,6 +43,17 @@ function loadEnvFile(envName) {
 // 加载对应环境的配置文件
 loadEnvFile(env);
 
+/** 可选正整数环境变量：未设置或非法返回 undefined（由使用方按默认值回落） */
+function optionalPositiveInt(raw) {
+  const n = parseInt(raw, 10);
+  return Number.isInteger(n) && n > 0 ? n : undefined;
+}
+
+/** 逗号分隔的名字列表：trim、过滤空项 */
+function splitNames(raw) {
+  return raw ? raw.split(",").map((s) => s.trim()).filter(Boolean) : [];
+}
+
 // 从环境变量构建配置对象
 const config = {
   NODE_ENV: env,
@@ -155,6 +166,36 @@ const config = {
   // userapp 项目专用目录：工作空间 {USERAPP_WORKSPACE_DIR}/{appId}，日志直接使用 {USERAPP_LOG_DIR}（已按 appId 挂载）
   USERAPP_WORKSPACE_DIR: process.env.USERAPP_WORKSPACE_DIR,
   USERAPP_LOG_DIR: process.env.USERAPP_LOG_DIR,
+
+  // ===== 沙箱文件管理（/api/sandbox-files，云电脑管理界面）=====
+  // 管理根目录：所有接口的 path 均为相对该目录的相对路径（字面校验 + realpath 级越界检查双重限定）。
+  // 云沙箱容器与个人电脑共用默认值（容器内用户家目录为 /home/user）；相对路径按进程 CWD 解析为绝对路径。
+  SANDBOX_FILE_ROOT_DIR: path.resolve(process.env.SANDBOX_FILE_ROOT_DIR || "/home/user"),
+  // 单文件上传上限（字节）：缺省沿用 DOWNLOAD_MAX_FILE_SIZE_BYTES，再缺省 5G
+  SANDBOX_FILE_UPLOAD_MAX_BYTES:
+    optionalPositiveInt(process.env.SANDBOX_FILE_UPLOAD_MAX_BYTES) ||
+    optionalPositiveInt(process.env.DOWNLOAD_MAX_FILE_SIZE_BYTES) ||
+    5 * 1024 * 1024 * 1024,
+  // 单次上传文件数上限（文件夹上传时为文件夹内文件总数）
+  SANDBOX_FILE_UPLOAD_MAX_COUNT: optionalPositiveInt(process.env.SANDBOX_FILE_UPLOAD_MAX_COUNT) || 20,
+  // 目录 / 多选打包下载的总大小上限（字节）：缺省沿用 DOWNLOAD_MAX_FILE_SIZE_BYTES，再缺省 5G
+  SANDBOX_FILE_DOWNLOAD_MAX_BYTES:
+    optionalPositiveInt(process.env.SANDBOX_FILE_DOWNLOAD_MAX_BYTES) ||
+    optionalPositiveInt(process.env.DOWNLOAD_MAX_FILE_SIZE_BYTES) ||
+    5 * 1024 * 1024 * 1024,
+  // 文本内容读写的单文件上限（字节）：缺省沿用 MAX_INLINE_FILE_SIZE_BYTES，再缺省 1M
+  SANDBOX_FILE_CONTENT_MAX_BYTES:
+    optionalPositiveInt(process.env.SANDBOX_FILE_CONTENT_MAX_BYTES) ||
+    optionalPositiveInt(process.env.MAX_INLINE_FILE_SIZE_BYTES) ||
+    1024 * 1024,
+  // 同名冲突策略（上传 / 移动 / 复制共用）：reject 拒绝 | overwrite 覆盖 | rename 自动改名 "name (2)"
+  SANDBOX_FILE_CONFLICT_POLICY: (process.env.SANDBOX_FILE_CONFLICT_POLICY || "reject").trim().toLowerCase(),
+  // 受保护条目名（任意层级按名匹配）：harness 内部目录，默认隐藏且禁止删除 / 重命名 / 移动 / 覆盖
+  SANDBOX_FILE_PROTECTED_ENTRIES: splitNames(process.env.SANDBOX_FILE_PROTECTED_ENTRIES).length
+    ? splitNames(process.env.SANDBOX_FILE_PROTECTED_ENTRIES)
+    : [".tmp", ".logs", ".claude", ".agents", ".nuwax-harness", ".opencode", ".agent-store"],
+  // 单层列表最多返回的条目数（超出按 truncated 标记，counts 仍统计全量）
+  SANDBOX_FILE_LIST_MAX_ENTRIES: optionalPositiveInt(process.env.SANDBOX_FILE_LIST_MAX_ENTRIES) || 2000,
   CLI_SERVICE_NAME: "nuwax-file-server",
   CLI_PID_DIR: process.env.CLI_PID_DIR || (
     process.platform === "win32"
@@ -200,6 +241,16 @@ export function validateConfig(cfg) {
   if (cfg.RCODER_AGENT_BOUND_USER_ID && !cfg.COMPUTER_WORKSPACE_DIR) {
     throw new Error(
       "RCODER_AGENT_BOUND_USER_ID is set but COMPUTER_WORKSPACE_DIR is empty: the single-user volume view needs the workspace root"
+    );
+  }
+  // 冲突策略：仅在声明了该键时校验（validateConfig 也被按部分配置对象调用）；真实配置对象始终有值（缺省 reject）
+  const SANDBOX_FILE_CONFLICT_POLICIES = ["reject", "overwrite", "rename"];
+  if (
+    cfg.SANDBOX_FILE_CONFLICT_POLICY !== undefined &&
+    !SANDBOX_FILE_CONFLICT_POLICIES.includes(cfg.SANDBOX_FILE_CONFLICT_POLICY)
+  ) {
+    throw new Error(
+      `SANDBOX_FILE_CONFLICT_POLICY must be one of ${SANDBOX_FILE_CONFLICT_POLICIES.join(", ")}, got '${cfg.SANDBOX_FILE_CONFLICT_POLICY}'`
     );
   }
 }

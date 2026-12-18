@@ -9,6 +9,7 @@ Cross-platform file service deployment tooling for Windows, Linux, and macOS.
 - **Configuration**: Environment variables and CLI flags
 - **Health endpoint**: `GET /health` for liveness checks
 - **PID file**: Tracks and manages the server process
+- **Sandbox file manager**: `/api/sandbox-files` — list / CRUD / upload / download / preview / search under a configurable root (cloud computer UI)
 
 ## Installation
 
@@ -180,6 +181,39 @@ curl http://localhost:60000/health
 | pid | number | Process ID |
 | memory | object | Memory usage (MB) |
 | env | string | Active environment name |
+
+## Sandbox file manager (云电脑管理)
+
+`/api/sandbox-files/*` manages files under one configurable root (`SANDBOX_FILE_ROOT_DIR`, default `/home/user`). The same build runs inside cloud sandbox containers and on personal machines; authentication and sandbox ownership are enforced by the Java gateway (`agent-platform`), which resolves the target machine's file-server per `sandboxId` and proxies the call.
+
+**Path model.** Every `path` parameter is relative to the root (`""` = root, `/`-separated, taken verbatim from list responses). Two boundaries apply: literal (absolute paths, `..`, NUL rejected) and realpath-level (any symlink on the path that resolves outside the root is rejected; for writes, the nearest existing ancestor is checked). Mutations are JSON bodies, batch operations return per-item results.
+
+**Visibility rules.** Dot-entries are hidden unless `showHidden=1`. Protected entries (`SANDBOX_FILE_PROTECTED_ENTRIES`: `.tmp`, `.logs`, `.claude`, `.agents`, `.nuwax-harness`, `.opencode`, `.agent-store`) are hidden at any depth and are off-limits to the file manager entirely: no delete / rename / move / overwrite / write into, and no reading either — `list` into them, `stat`, `download`, `download-multi`, `content` and `search` starting inside them all return `PROTECTED` (upload staging lives in `.tmp/uploads`, harness config in `.claude`). With `showHidden=1` they appear marked `isProtected` so users know they exist. Symlinks whose target resolves outside the root are not listed (they cannot be opened and would only leak the target's size/mtime); dangling symlinks stay listed so they can be deleted. Deletion is permanent (no trash) — sandboxes and personal machines behave the same.
+
+| Method | Path | Params | Returns |
+| ------ | ---- | ------ | ------- |
+| GET | `/list` | `path`, `type=all\|dir\|file`, `showHidden`, `limit` | `entries[]` (name, path, isDir, isSymlink, size, mtimeMs, extension, mimeType, childCount, isHidden, isProtected), `counts{total,dirs,files}`, `truncated`, `exists` |
+| GET | `/stat` | `path` | `entry` |
+| POST | `/mkdir` | `{parentPath, name}` | `entry` |
+| POST | `/create-file` | `{parentPath, name}` | `entry` (exclusive create, `EEXIST` if present) |
+| POST | `/rename` | `{path, newName}` | `entry` |
+| POST | `/move` | `{paths[], destDir, conflictPolicy?}` | `results[]`, `succeeded`, `failed` |
+| POST | `/copy` | `{paths[], destDir, conflictPolicy?}` | `results[]`, `succeeded`, `failed` |
+| POST | `/delete` | `{paths[]}` | `results[]`, `succeeded`, `failed` |
+| POST | `/upload` | multipart `files[]`, `path` (destination directory), `relativePaths[]` (per-file target path, same order as files; its leaf is the authoritative file name) — accepted either as repeated fields or as one JSON array string (the Java gateway exposes the JSON form to browsers, because Spring splits single-valued list params on commas). **Pick one form**: `path` set → `relativePaths` are relative to it (folder upload: `webkitRelativePath`); `path` omitted → `relativePaths` are relative to the root. Mixing both nests the file one level deeper. Gateways that re-encode multipart filenames must always send `relativePaths`. `conflictPolicy?` | `results[]` (per file) |
+| GET | `/download` | `path`, `disposition=inline\|attachment` | file stream (Range supported) or zip for directories |
+| POST | `/download-multi` | `{paths[], zipName?}` | zip stream |
+| GET / PUT | `/content` | `path` / `{path, content}` | text content (`{content, size, mtimeMs}`), size-capped, binary rejected |
+| GET | `/search` | `path`, `kw`, `type`, `limit`, `maxVisit`, `timeoutMs` | `entries[]`, `truncated`, `visited` |
+| GET | `/config` | — | limits, conflict policy, protected entries, `rootName` (basename only — the absolute root is never echoed) |
+
+**Conflict policy** (`reject` default, `overwrite`, `rename` → `name (2).txt`) applies to upload / move / copy; per-request `conflictPolicy` overrides `SANDBOX_FILE_CONFLICT_POLICY`. `overwrite` only replaces like with like (file over file, directory over directory) — a file never replaces a directory tree (`EISDIR`) and vice versa (`ENOTDIR`). Under `reject` / `rename`, files are placed exclusively (hard link + unlink, falling back to `COPYFILE_EXCL` where hard links are unsupported), so concurrent uploads of the same name never silently overwrite each other. Batch endpoints (`move` / `copy` / `delete` / `download-multi`) accept at most 1000 paths per request. JSON bodies are capped before the global 2000 MB parser (`413 TOO_LARGE`, limit = max(4 × `SANDBOX_FILE_CONTENT_MAX_BYTES`, 4 MB)); multipart uploads are not affected. On Windows, reserved device names (`CON`, `NUL.txt`, `COM1`…) and names ending with a dot or space are rejected as `INVALID_PARAM`.
+
+**Error codes.** Validation errors return the standard envelope with `code` (`error.details.code`): `ILLEGAL_PATH`, `ROOT_FORBIDDEN`, `PROTECTED`, `EEXIST`, `ENOENT`, `ENOTDIR`, `EISDIR`, `CYCLE`, `TOO_LARGE`, `TOO_MANY_FILES`, `UNSUPPORTED_TYPE`, `BINARY_FILE`, `INVALID_PARAM`, `IO_ERROR`.
+
+**Zip downloads** skip protected entries and symlinks *inside* directories (escape / cycle safety); a top-level symlink the user selected explicitly is resolved to its target (file content / directory walk), consistent with `/download`. Hidden non-protected entries (`.git`, `.env`, `.gitignore`) are included because download is an export. Multi-select uses each entry's basename as its zip root, switching to the entry's relative path when basenames collide (`a/x.txt` + `b/x.txt`); the root itself cannot be zipped. Size (`SANDBOX_FILE_DOWNLOAD_MAX_BYTES`) and entry count (200 000) limits are checked during the walk and abort early. Entry names are sanitized on generation (backslashes / control characters replaced, `..` / `.` / empty segments and drive-letter prefixes neutralized — mirrors the extractor-side `assertSafeZipEntryPath` rule) so a POSIX file literally named `..\..\evil.txt` cannot become a Zip Slip on Windows clients; the on-disk file is untouched. Entry names with non-ASCII characters carry the zip UTF-8 flag (bit 11).
+
+**Gateway.** Calls normally arrive through the Java gateway (`agent-platform`, `/api/sandbox-files/*`), which enforces sandbox ownership (cloud `GLOBAL` sandboxes allowed, personal `USER` sandboxes only for their owner) and forwards container-routing headers (`x-user-id`, `x-service-type`, `x-workspace-type`) that the rcoder forwarding layer uses to reach the user's container; file-server ignores them. The gateway also re-encodes multipart filenames, so it always sends `relativePaths` — the file name source of truth. file-server performs no authentication for this module, exactly like its other routes: `x-api-key` is validated at the container entry layer and sandbox ownership / login state at the Java gateway; operations must keep the file-server port reachable only from the internal network.
 
 ## Cross-platform notes
 
