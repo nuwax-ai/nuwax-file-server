@@ -7,7 +7,7 @@ import { log, logger } from "./utils/log/logUtils.js";
 import logCacheManager from "./utils/log/logCacheManager.js";
 import { errorHandler, notFoundHandler } from "./utils/error/errorHandler.js";
 import router from "./routes/router.js";
-import { sandboxFileBodyLimit } from "./routes/sandboxFileRoutes.js";
+import { sandboxFileBodyLimitError } from "./routes/sandboxFileRoutes.js";
 import { cleanupInitProjectOnStartup } from "./utils/project/initProjectCleanupUtils.js";
 import { resolveServiceContext, resolveWorkspaceDir } from "./utils/computer/workspaceContext.js";
 import { escapesRoot } from "./utils/computer/computerFileUtils.js";
@@ -19,8 +19,11 @@ import fsp from "fs/promises";
 
 const app = express();
 
-// 沙箱文件管理 JSON 体上限须在全局 express.json（limit 2000mb）之前拦截，否则超大 /content 体已被整体读进内存
-app.use("/api/sandbox-files", sandboxFileBodyLimit);
+// 沙箱文件管理：JSON 体按 8mb 流式限额。必须挂在全局 express.json（limit 2000mb，为项目大包设计）之前——
+// body-parser 在读取流时逐字节计数，超限即 413，不依赖 Content-Length（Java 网关的 RestTemplate 发 JSON 用 chunked）；
+// 先挂载的解析器消费 body 后置 req._body，后面的全局解析器直接跳过，其它路由不受影响。multipart 上传不在此限；
+// 超限映射须与解析器同处注册（router 级中间件收不到）
+app.use("/api/sandbox-files", express.json({ limit: "8mb" }), sandboxFileBodyLimitError);
 
 // 解析 JSON 请求体，使用 json-bigint 处理大整数
 app.use(

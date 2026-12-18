@@ -2,7 +2,6 @@ import fs from "fs";
 import path from "path";
 import archiver from "archiver";
 import { lookup as lookupMimeType } from "mime-types";
-import { isBinaryFile } from "isbinaryfile";
 import config from "../../appConfig/index.js";
 import { log } from "../log/logUtils.js";
 import { ValidationError, SystemError } from "../error/errorHandler.js";
@@ -31,7 +30,7 @@ import { movePath } from "../common/fileSystemUtils.js";
  *
  * 错误约定：用户可纠正的错误一律 ValidationError，details.code 为稳定业务码
  * （ILLEGAL_PATH / ROOT_FORBIDDEN / PROTECTED / EEXIST / ENOENT / ENOTDIR / EISDIR / CYCLE / TOO_LARGE / TOO_MANY_FILES /
- *   UNSUPPORTED_TYPE / BINARY_FILE / INVALID_PARAM / IO_ERROR），前端按 code 分支提示；
+ *   UNSUPPORTED_TYPE / INVALID_PARAM / IO_ERROR），前端按 code 分支提示；
  * 批量操作（move/copy/delete/upload）逐项返回结果，单项失败不影响其他项。
  * 落盘语义：reject / rename 策略下文件落盘为独占创建（link + 删源，不支持硬链接的文件系统退回 COPYFILE_EXCL），
  * 并发写同名目标不会静默互相覆盖；overwrite 为覆盖语义（先删后写）。
@@ -62,7 +61,7 @@ const LEADING_SEP_RE = process.platform === "win32" ? /^[\/\\]+/ : /^\/+/;
 // ---------------------------------------------------------------------------
 
 /** 管理根目录（每次调用读取配置，便于测试切换根目录） */
-export function sandboxRoot() {
+function sandboxRoot() {
   const root = config.SANDBOX_FILE_ROOT_DIR;
   if (!root) {
     throw new SystemError("SANDBOX_FILE_ROOT_DIR is not configured");
@@ -106,7 +105,7 @@ const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i
  * @param {string} field 字段名
  * @param {NodeJS.Platform} [platform] 平台（测试注入）
  */
-export function assertPortableEntryName(name, field, platform = process.platform) {
+function assertPortableEntryName(name, field, platform = process.platform) {
   if (platform === "win32" && (WINDOWS_RESERVED_NAME_RE.test(name) || /[. ]$/.test(name))) {
     throw invalid(`Windows 不允许的文件名: ${name}`, "INVALID_PARAM", { field, entry: name });
   }
@@ -255,7 +254,7 @@ function assertBatchPaths(paths, field = "paths") {
  * @param {string} [field] 入参字段名（错误提示用）
  * @returns {string} 绝对路径
  */
-export function resolveSandboxPath(rootDir, relPath, field = "path") {
+function resolveSandboxPath(rootDir, relPath, field = "path") {
   const raw = relPath == null ? "" : String(relPath);
   const resolvedRoot = path.resolve(rootDir);
   const blank = raw.trim();
@@ -761,35 +760,6 @@ export async function createSandboxDirectory(parentRel, name) {
 }
 
 /**
- * 新建空文本文件（wx 独占创建：已存在即 EEXIST，不经冲突策略——由前端决定是否覆盖写入）。
- * @param {unknown} parentRel 父目录相对路径（空为根）
- * @param {unknown} name 文件名
- */
-export async function createSandboxFile(parentRel, name) {
-  const rootDir = sandboxRoot();
-  const parentAbs = resolveSandboxPath(rootDir, parentRel, "parentPath");
-  const parentRelNorm = toRelativePath(rootDir, parentAbs);
-  await assertExistingDir(rootDir, parentAbs, "parentPath", parentRelNorm);
-  assertNoProtectedSegments(rootDir, parentAbs, "parentPath", parentRelNorm);
-  const safeName = safeEntryName(name, "name");
-  if (isProtectedEntry(safeName)) {
-    throw invalid(`受保护条目名，禁止创建: ${safeName}`, "PROTECTED", { field: "name", entry: safeName });
-  }
-  const target = path.join(parentAbs, safeName);
-  try {
-    await fs.promises.writeFile(target, "", { flag: "wx" });
-  } catch (error) {
-    if (error.code === "EEXIST") {
-      throw invalid(`同名条目已存在: ${safeName}`, "EEXIST", { field: "name", entry: safeName });
-    }
-    log(LOG_ID, "WARN", "Create file failed", { path: joinRel(parentRelNorm, safeName), error: error.message });
-    throw invalid(`创建文件失败 (${error.code || error.message})`, "IO_ERROR", { field: "name", entry: safeName });
-  }
-  log(LOG_ID, "INFO", "Created file", { path: joinRel(parentRelNorm, safeName) });
-  return statEntry(rootDir, target, joinRel(parentRelNorm, safeName), safeName);
-}
-
-/**
  * 同目录重命名（文件 / 目录通用，newName 仅名字，跨目录移动走 move）。
  * 大小写不敏感文件系统（macOS/Windows）上仅改大小写的重命名会被判为重名而拒绝，属可接受的取舍。
  * @param {unknown} relPath 现有条目相对路径
@@ -1085,125 +1055,6 @@ export async function storeUploadedFiles(files, destRel, { relativePaths, confli
   }
   const succeeded = results.filter((r) => r.success).length;
   return { results, succeeded, failed: results.length - succeeded };
-}
-
-// ---------------------------------------------------------------------------
-// 文本内容读写
-// ---------------------------------------------------------------------------
-
-/**
- * 读取文本文件内容（在线预览 / 编辑器加载）。
- * 非文件、超过 SANDBOX_FILE_CONTENT_MAX_BYTES、二进制文件（isbinaryfile 读文件头判定）均拒绝。
- * @param {unknown} relPath
- * @returns {Promise<{path: string, content: string, size: number, mtimeMs: number, encoding: "utf8"}>}
- */
-export async function readSandboxContent(relPath) {
-  const rootDir = sandboxRoot();
-  const abs = resolveSandboxPath(rootDir, relPath);
-  const rel = toRelativePath(rootDir, abs);
-  assertNoProtectedSegments(rootDir, abs, "path", rel);
-  await assertWithinRootReal(rootDir, abs, "path", rel);
-  await lstatExisting(abs, rel);
-  // 跟随（界内）符号链接读取目标：与静态文件 sendFile 口径一致，只要最终是文件即可
-  let stat;
-  try {
-    stat = await fs.promises.stat(abs);
-  } catch (error) {
-    if (error.code === "ENOENT") {
-      throw invalid("条目不存在（悬空符号链接）", "ENOENT", { field: "path", path: rel });
-    }
-    throw error;
-  }
-  if (!stat.isFile()) {
-    throw invalid("path 必须是文件", "EISDIR", { field: "path", path: rel });
-  }
-  const maxBytes = config.SANDBOX_FILE_CONTENT_MAX_BYTES;
-  if (stat.size > maxBytes) {
-    throw invalid(`文件过大，不支持在线预览 (>${Math.round(maxBytes / 1024 / 1024)}MB)`, "TOO_LARGE", {
-      field: "path",
-      path: rel,
-      size: stat.size,
-      maxSize: maxBytes,
-    });
-  }
-  if (await isBinaryFile(abs)) {
-    throw invalid("二进制文件，不支持在线预览", "BINARY_FILE", { field: "path", path: rel });
-  }
-  let content;
-  try {
-    content = await fs.promises.readFile(abs, "utf8");
-  } catch (error) {
-    log(LOG_ID, "WARN", "Read file content failed", { path: rel, error: error.message });
-    throw new SystemError(`读取文件失败: ${error.message}`, { path: rel, originalError: error.message });
-  }
-  return { path: rel, content, size: stat.size, mtimeMs: stat.mtimeMs, encoding: "utf8" };
-}
-
-/**
- * 写入文本内容（编辑器保存）。目标已存在时必须是普通文件；不存在时创建（父目录须存在）。
- * 内容按 UTF-8 字节数受 SANDBOX_FILE_CONTENT_MAX_BYTES 约束，与预览上限对称。
- * @param {unknown} relPath
- * @param {unknown} content 文本内容（必须为字符串）
- */
-export async function writeSandboxContent(relPath, content) {
-  const rootDir = sandboxRoot();
-  if (typeof content !== "string") {
-    throw invalid("content 必须为字符串", "INVALID_PARAM", { field: "content", type: typeof content });
-  }
-  const bytes = Buffer.byteLength(content, "utf8");
-  const maxBytes = config.SANDBOX_FILE_CONTENT_MAX_BYTES;
-  if (bytes > maxBytes) {
-    throw invalid(`内容过大，超过单文件文本上限 (>${Math.round(maxBytes / 1024 / 1024)}MB)`, "TOO_LARGE", {
-      field: "content",
-      size: bytes,
-      maxSize: maxBytes,
-    });
-  }
-  const { abs, rel } = await resolveMutablePath(rootDir, relPath);
-  // 目标已存在：写内容会跟随链接，须按目标判定——叶子是符号链接时目标必须存在（悬空链接按未越界放行了 realpath 校验，
-  // 若继续 writeFile 会在链接指向的任意位置创建文件）；悬空链接直接拒绝，不断言目标在根内（能解析的越界链接已被 realpath 校验拦下）
-  let existing;
-  try {
-    existing = await fs.promises.lstat(abs);
-  } catch (error) {
-    if (error.code !== "ENOENT") {
-      throw error;
-    }
-  }
-  if (existing) {
-    if (existing.isSymbolicLink()) {
-      let target;
-      try {
-        target = await fs.promises.stat(abs);
-      } catch (error) {
-        if (error.code === "ENOENT") {
-          throw invalid("目标是悬空符号链接，不能写入", "ENOENT", { field: "path", path: rel });
-        }
-        throw error;
-      }
-      if (!target.isFile()) {
-        throw invalid("path 必须是文件", "EISDIR", { field: "path", path: rel });
-      }
-    } else if (!existing.isFile()) {
-      throw invalid("path 必须是文件", "EISDIR", { field: "path", path: rel });
-    }
-  } else {
-    await assertWritableTarget(rootDir, abs, "path", rel);
-    try {
-      await fs.promises.access(path.dirname(abs), fs.constants.W_OK);
-    } catch (error) {
-      throw invalid("父目录不存在或不可写", "ENOENT", { field: "path", path: rel });
-    }
-  }
-  try {
-    await fs.promises.writeFile(abs, content, "utf8");
-  } catch (error) {
-    log(LOG_ID, "WARN", "Write file content failed", { path: rel, error: error.message });
-    throw new SystemError(`写入文件失败: ${error.message}`, { path: rel, originalError: error.message });
-  }
-  const stat = await fs.promises.stat(abs);
-  log(LOG_ID, "INFO", "Wrote file content", { path: rel, size: bytes });
-  return { path: rel, size: bytes, mtimeMs: stat.mtimeMs };
 }
 
 // ---------------------------------------------------------------------------
@@ -1557,7 +1408,6 @@ export function getSandboxFileConfig() {
     maxUploadBytes: config.SANDBOX_FILE_UPLOAD_MAX_BYTES,
     maxUploadCount: config.SANDBOX_FILE_UPLOAD_MAX_COUNT,
     maxDownloadBytes: config.SANDBOX_FILE_DOWNLOAD_MAX_BYTES,
-    maxContentBytes: config.SANDBOX_FILE_CONTENT_MAX_BYTES,
     conflictPolicy: config.SANDBOX_FILE_CONFLICT_POLICY,
     protectedEntries: [...(config.SANDBOX_FILE_PROTECTED_ENTRIES || [])],
     listMaxEntries: config.SANDBOX_FILE_LIST_MAX_ENTRIES,

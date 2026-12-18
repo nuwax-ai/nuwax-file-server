@@ -11,14 +11,11 @@ import {
   listSandboxDir,
   statSandboxEntry,
   createSandboxDirectory,
-  createSandboxFile,
   renameSandboxEntry,
   moveSandboxEntries,
   copySandboxEntries,
   deleteSandboxEntries,
   storeUploadedFiles,
-  readSandboxContent,
-  writeSandboxContent,
   searchSandboxFiles,
   resolveSandboxDownload,
   createSandboxZip,
@@ -38,74 +35,6 @@ import {
 
 const sandboxFileRouter = express.Router();
 const LOG_ID = "sandbox-files";
-
-/**
- * 沙箱文件管理 JSON 体上限（必须挂在 server.js 的全局 express.json 之前才有效）：
- * 全局 limit 是 2000mb（为项目大包设计），若等到路由层再拒绝，一个 2GB 的 PUT /content 已被整体读进内存。
- * 上限 = max(文本内容上限 × 4, 4mb)：内容经 JSON 转义会膨胀（\uXXXX 形态最多 6 倍；浏览器 / 网关 Jackson 按 UTF-8 直出约 1 倍），
- * 4 倍覆盖常见转义；其余 JSON 接口（paths ≤ 1000 条）远小于 4mb。只拦 application/json，multipart 上传不在此限。
- * 只能预判 Content-Length：带体的 chunked JSON 无法预判大小，一律 411 拒绝。两者（Content-Length / Transfer-Encoding）皆无的
- * 请求按 RFC 7230 §3.3.3 即无体（客户端若仍发字节，llhttp 会把它当作下一个请求解析成 400，进不了解析器）——放行无内存风险。
- */
-export function sandboxFileBodyLimit(req, res, next) {
-  if (!req.is("application/json")) {
-    return next();
-  }
-  const hasBody = req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
-  const maxBytes = Math.max(config.SANDBOX_FILE_CONTENT_MAX_BYTES * 4, 4 * 1024 * 1024);
-  const length = Number(req.headers["content-length"]);
-  if (hasBody && req.headers["transfer-encoding"]) {
-    return rejectAfterDrain(req, res, 411, {
-      success: false,
-      code: "INVALID_PARAM",
-      error: { type: "LENGTH_REQUIRED", message: "JSON 请求体必须带 Content-Length（不接受 chunked）" },
-    });
-  }
-  if (!Number.isFinite(length) || length <= maxBytes) {
-    return next();
-  }
-  return rejectAfterDrain(req, res, 413, {
-    success: false,
-    code: "TOO_LARGE",
-    error: { type: "PAYLOAD_TOO_LARGE", message: `请求体超过上限 ${maxBytes} 字节`, maxSize: maxBytes, size: length },
-  });
-}
-
-/**
- * 读完（丢弃）请求体后再回应：响应若先于请求体结束，Node 丢弃剩余体时客户端还在写，收到的是 RST 而不是状态码
- * （浏览器表现为"网络错误"）。体在 2s 内发完就等它；超大 / 恶意体不等，直接回应，剩余交给 Node 丢弃。不缓冲，内存恒定。
- */
-function rejectAfterDrain(req, res, status, payload) {
-  // 守卫挂在请求日志中间件之前，不记一条就完全看不见拒绝事件（排障需要知道是谁在发超大 / chunked 体）
-  log(LOG_ID, "WARN", "Rejected oversized or chunked JSON body before parsing", {
-    method: req.method,
-    url: req.originalUrl,
-    ip: req.ip,
-    status,
-    contentLength: req.headers["content-length"] ?? null,
-    transferEncoding: req.headers["transfer-encoding"] ?? null,
-  });
-  const body = JSON.stringify(payload);
-  res.setHeader("Connection", "close");
-  let finished = false;
-  const respond = () => {
-    if (finished || res.headersSent) {
-      return;
-    }
-    finished = true;
-    res.status(status).type("application/json").end(body);
-  };
-  const timer = setTimeout(respond, 2000);
-  const clear = () => clearTimeout(timer);
-  req.on("end", () => {
-    clear();
-    respond();
-  });
-  req.on("error", clear);
-  req.on("aborted", clear);
-  req.resume();
-  return undefined;
-}
 
 // 上传暂存文件请求级清理（挂在 router 级，覆盖上传路由）：已落盘（link + 删源 / rename）的暂存路径 unlink 报 ENOENT 被静默忽略
 sandboxFileRouter.use(cleanupMulterFiles);
@@ -270,40 +199,11 @@ const routes = [
     }),
   },
   {
-    // 文本内容读取（预览 / 编辑器加载）
-    path: "/content",
-    method: "get",
-    handler: asyncHandler(async (req, res) => {
-      const { path: relPath } = req.query;
-      const result = await readSandboxContent(relPath);
-      res.status(200).json({ success: true, ...result });
-    }),
-  },
-  {
-    // 文本内容写入（编辑器保存）
-    path: "/content",
-    method: "put",
-    handler: asyncHandler(async (req, res) => {
-      const { path: relPath, content } = req.body || {};
-      const result = await writeSandboxContent(relPath, content);
-      res.status(200).json({ success: true, ...result });
-    }),
-  },
-  {
     path: "/mkdir",
     method: "post",
     handler: asyncHandler(async (req, res) => {
       const { parentPath, name } = req.body || {};
       const entry = await createSandboxDirectory(parentPath, name);
-      res.status(200).json({ success: true, entry });
-    }),
-  },
-  {
-    path: "/create-file",
-    method: "post",
-    handler: asyncHandler(async (req, res) => {
-      const { parentPath, name } = req.body || {};
-      const entry = await createSandboxFile(parentPath, name);
       res.status(200).json({ success: true, entry });
     }),
   },
@@ -429,5 +329,23 @@ routes.forEach((route) => {
   chain.push(route.handler);
   sandboxFileRouter[route.method](route.path, ...chain);
 });
+
+/**
+ * JSON 体超限映射：须与 server.js 里挂载的 express.json({ limit: "8mb" }) 同处注册——解析器在 router 之前，
+ * 超限错误到不了 router 级中间件。body-parser 在流式读取时触发（chunked 同样生效）→ 400 信封 TOO_LARGE。
+ */
+export function sandboxFileBodyLimitError(err, req, res, next) {
+  if (err && err.type === "entity.too.large") {
+    return next(
+      new ValidationError("JSON 请求体超过上限 8MB", {
+        code: "TOO_LARGE",
+        maxSize: 8 * 1024 * 1024,
+        length: err.length,
+        limit: err.limit,
+      })
+    );
+  }
+  return next(err);
+}
 
 export default sandboxFileRouter;

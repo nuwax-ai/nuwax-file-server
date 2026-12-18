@@ -110,7 +110,6 @@ Used by `/api/sandbox-files` (cloud computer file manager). All `path` parameter
 | `SANDBOX_FILE_UPLOAD_MAX_BYTES` | `DOWNLOAD_MAX_FILE_SIZE_BYTES`, else 5 GiB | Max single upload size (bytes). Enforced per request by multer |
 | `SANDBOX_FILE_UPLOAD_MAX_COUNT` | `20` | Max files per upload request (folder uploads count every file inside) |
 | `SANDBOX_FILE_DOWNLOAD_MAX_BYTES` | `DOWNLOAD_MAX_FILE_SIZE_BYTES`, else 5 GiB | Max total size (bytes) of a directory / multi-select zip download |
-| `SANDBOX_FILE_CONTENT_MAX_BYTES` | `MAX_INLINE_FILE_SIZE_BYTES`, else 1 MiB | Max file size (bytes) for text preview / edit (`/content`). Also caps JSON request bodies of the module before the global 2000 MB parser: limit = max(4 × this value, 4 MB) → `413 TOO_LARGE`; multipart uploads are not affected |
 | `SANDBOX_FILE_CONFLICT_POLICY` | `reject` | Same-name conflict policy for upload / move / copy: `reject`, `overwrite`, `rename` (`name (2).ext`). Invalid values fail at startup; requests may override per call |
 | `SANDBOX_FILE_PROTECTED_ENTRIES` | `.tmp,.logs,.claude,.agents,.nuwax-harness,.opencode,.agent-store` | Comma-separated entry names (matched at any depth) that are hidden and off-limits to the file manager: cannot be deleted / renamed / moved / written into, nor read (`list` into, `stat`, `download`, `content`, `search` start → `PROTECTED`). Upload staging lives in `.tmp/uploads` |
 | `SANDBOX_FILE_LIST_MAX_ENTRIES` | `2000` | Max entries returned per directory listing (`truncated=true` beyond it; `counts` still cover the whole directory) |

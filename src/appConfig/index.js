@@ -183,11 +183,6 @@ const config = {
     optionalPositiveInt(process.env.SANDBOX_FILE_DOWNLOAD_MAX_BYTES) ||
     optionalPositiveInt(process.env.DOWNLOAD_MAX_FILE_SIZE_BYTES) ||
     5 * 1024 * 1024 * 1024,
-  // 文本内容读写的单文件上限（字节）：缺省沿用 MAX_INLINE_FILE_SIZE_BYTES，再缺省 1M
-  SANDBOX_FILE_CONTENT_MAX_BYTES:
-    optionalPositiveInt(process.env.SANDBOX_FILE_CONTENT_MAX_BYTES) ||
-    optionalPositiveInt(process.env.MAX_INLINE_FILE_SIZE_BYTES) ||
-    1024 * 1024,
   // 同名冲突策略（上传 / 移动 / 复制共用）：reject 拒绝 | overwrite 覆盖 | rename 自动改名 "name (2)"
   SANDBOX_FILE_CONFLICT_POLICY: (process.env.SANDBOX_FILE_CONFLICT_POLICY || "reject").trim().toLowerCase(),
   // 受保护条目名（任意层级按名匹配）：harness 内部目录，默认隐藏且禁止删除 / 重命名 / 移动 / 覆盖
